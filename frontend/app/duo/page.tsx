@@ -6,7 +6,7 @@ import { Suspense, useCallback, useEffect, useState } from "react";
 import { useRemote } from "@/lib/remote";
 import { getPair, getSaved, getShared, type PairScore } from "@/lib/api";
 import { positionName } from "@/lib/positions";
-import { FEW_GAMES, Score, Verdict, gameCount } from "@/lib/verdict";
+import { FEW_GAMES, Gauge, Verdict, gameCount } from "@/lib/verdict";
 import { POLL_MS, Progress } from "@/lib/progress";
 import { Basis, Habits, Lead, Player, Projection, peer, togetherSentence } from "@/lib/habits";
 import { AccountNotice, SaveHint, accountReady, typesRiotId, useAccount, useRiotId, visiting } from "@/lib/account";
@@ -45,14 +45,18 @@ function Result({ pair, onRefreshed, shared = false, mine = true }: { pair: Pair
   ].filter((player) => player.games < FEW_GAMES);
   return (
     <>
-      <h2>{shared || !mine ? "Duo score" : "Your duo score"}: <Score score={found.score} /></h2>
-      <p className="verdict-line"><Verdict score={found.score} /></p>
-      <p><Player name={left.riot_id} side="left" /> as {positionName(found.positions.left)} with <Player name={right.riot_id} side="right" /> as {positionName(found.positions.right)}.</p>
-      <p>At {found.minute} minutes you two are projected to be <Lead gold={found.edge.total} even="about even with" ahead="ahead of" behind="behind" /> the other team&apos;s {positions}.</p>
-      {thin.map((player) => (
-        <p key={player.name} className="hint">{player.name} has only {gameCount(player.games)} as {positionName(player.position)}, so the score leans on the average {peer(player.position)}.</p>
-      ))}
-      <p className="sub">50 is an average duo for these positions. Higher is better.</p>
+      <section className="hero-result">
+        <h2 className="hero-score"><span className="hero-label">{shared || !mine ? "Duo score" : "Your duo score"}<span className="vh">: </span></span><Gauge score={found.score} /></h2>
+        <div className="hero-body">
+          <p className="verdict-line"><Verdict score={found.score} /></p>
+          <p className="hero-players"><Player name={left.riot_id} side="left" /> as {positionName(found.positions.left)} with <Player name={right.riot_id} side="right" /> as {positionName(found.positions.right)}.</p>
+          <p>At {found.minute} minutes you two are projected to be <Lead gold={found.edge.total} even="about even with" ahead="ahead of" behind="behind" /> the other team&apos;s {positions}.</p>
+          {thin.map((player) => (
+            <p key={player.name} className="hint">{player.name} has only {gameCount(player.games)} as {positionName(player.position)}, so the score leans on the average {peer(player.position)}.</p>
+          ))}
+          <p className="hint">50 is an average duo for these positions. Higher is better.</p>
+        </div>
+      </section>
 
       <h3>What each of you brings</h3>
       <Projection name={left.riot_id} side="left" reading={found.edge.left} minute={found.minute} position={found.positions.left} />
@@ -103,7 +107,7 @@ function SharedQuery({ token }: { token: string }) {
   const ignore = useCallback(() => undefined, []);
   return (
     <main>
-      <h1><Link href="/">lolpredictor</Link></h1>
+      <h1>Check a duo</h1>
       {pair?.shared_at && !pair.expired && <p className="hint">Shared result, checked on {new Date(pair.shared_at * 1000).toLocaleDateString()}.</p>}
       {loading && !pair && <p className="sub">Loading the shared result…</p>}
       {error && <div className="gate"><strong>Can&apos;t open this link.</strong>{error}</div>}
@@ -149,7 +153,7 @@ function PairQuery() {
   }, [waiting, tick]);
   return (
     <main>
-      <h1><Link href="/">lolpredictor</Link></h1>
+      <h1>Check a duo</h1>
       <p className="sub">{member ? "Enter two Riot IDs to see how they do as a duo." : "Enter your Riot ID and a friend's Riot ID to see how you do as a duo."}</p>
       {!visitor && <AccountNotice account={account} remaining={pair?.remaining} named={false} />}
       {allowed && <form method="get" action="/duo/" className="pair">

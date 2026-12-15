@@ -9,7 +9,7 @@ export default function MovedToDuo() {
   }, []);
   return (
     <main>
-      <h1><Link href="/">lolpredictor</Link></h1>
+      <h1>Check a duo</h1>
       <p>Duo checks now live at <Link href="/duo/">/duo</Link>.</p>
     </main>
   );

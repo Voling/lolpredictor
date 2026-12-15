@@ -31,10 +31,13 @@ function Seat({ seat }: { seat: RecentSeat }) {
 function Duo({ duo }: { duo: ShownDuo }) {
   return (
     <>
-      <div className="demo-names"><Seat seat={duo.left} /> with <Seat seat={duo.right} /></div>
-      <div className="demo-result">
-        <strong><Score score={duo.score} /></strong> <Verdict score={duo.score} /> <span className={`demo-gold${duo.gold > 0 ? " ahead" : duo.gold < 0 ? " behind" : ""}`}>{gold(duo.gold, duo.minute)}</span>
-        {duo.href && <Link href={duo.href} className="demo-gold">Open</Link>}
+      <strong className="duo-score"><Score score={duo.score} /></strong>
+      <div>
+        <div className="demo-names"><Seat seat={duo.left} /> with <Seat seat={duo.right} /></div>
+        <div className="demo-result">
+          <Verdict score={duo.score} /> <span className={`demo-gold${duo.gold > 0 ? " ahead" : duo.gold < 0 ? " behind" : ""}`}>{gold(duo.gold, duo.minute)}</span>
+          {duo.href && <Link href={duo.href} className="demo-gold">Open</Link>}
+        </div>
       </div>
     </>
   );

@@ -89,7 +89,7 @@ function FriendsQuery() {
   }, [waiting, tick]);
   return (
     <main>
-      <h1><Link href="/">lolpredictor</Link></h1>
+      <h1>Rank friends</h1>
       <p className="sub">Enter your Riot ID and your friends&apos; Riot IDs.</p>
       {!visitor && <AccountNotice account={account} remaining={found?.remaining} />}
       {allowed && <form method="get" action="/friends/" className="pair">
