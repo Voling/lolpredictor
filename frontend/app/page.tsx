@@ -25,19 +25,19 @@ export default function Home() {
 
   return (
     <main>
-      <h1>Find out which friends you play best with in ranked.</h1>
-      <p className="sub">Enter two Riot IDs and get a duo score from how each of you plays.</p>
+      <h1>lolpredictor</h1>
+      <p className="sub">Find out which friends you play best with in ranked.</p>
       <form method="get" action="/duo/" className="pair quick">
         <label>Your Riot ID <input key={yours} name="a" defaultValue={yours} placeholder="name#tag" autoCapitalize="none" autoCorrect="off" spellCheck={false} required /></label>
         <label>Friend&apos;s Riot ID <input name="b" placeholder="name#tag" autoCapitalize="none" autoCorrect="off" spellCheck={false} required /></label>
-        <button type="submit">Check this duo</button>
+        <button type="submit">Check</button>
       </form>
-      {authEnabled && <p className="or">You don&apos;t need an account. Sign in to save your checks.</p>}
 
       <h3>How to use it</h3>
+      {authEnabled && <p>You don&apos;t need an account. Sign in to save your checks.</p>}
       <div className="ways">
-        <p><Link href="/friends/">Rank your friends</Link>Enter your Riot ID and your friends&apos; Riot IDs. Each friend gets a score.</p>
-        <p><Link href="/duo/">Check one duo</Link>Enter your Riot ID and one friend&apos;s Riot ID to get a score for the two of you.</p>
+        <p><Link href="/friends/">Rank your friends</Link>. Enter your Riot ID and your friends&apos; Riot IDs. Each friend gets a score.</p>
+        <p><Link href="/duo/">Check one duo</Link>. Enter your Riot ID and one friend&apos;s Riot ID to get a score for the two of you.</p>
       </div>
 
       <h3>What the score means</h3>
