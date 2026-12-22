@@ -2,6 +2,7 @@ import gzip
 import json
 import logging
 import re
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,10 +19,14 @@ SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
 CRAWL = "crawl"
 EVERYTHING = "all"
 BATCH_NAME = re.compile(r"^batch-\d{8}-\d{6}$")
-MIGRATION = """
-ALTER TABLE matches ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'crawl';
+MIGRATIONS = {
+    ("matches", "end_result"): "ALTER TABLE matches ADD COLUMN IF NOT EXISTS end_result TEXT;",
+    ("matches", "source"): "ALTER TABLE matches ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'crawl';",
+    ("matches", "batch"): """
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS batch TEXT;
 CREATE INDEX IF NOT EXISTS matches_batch ON matches (batch);
+""",
+    ("batches", "batch"): """
 CREATE TABLE IF NOT EXISTS batches (
     batch           TEXT PRIMARY KEY,
     source          TEXT NOT NULL,
@@ -30,7 +35,32 @@ CREATE TABLE IF NOT EXISTS batches (
     started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at     TIMESTAMPTZ
 );
-"""
+""",
+    ("player_names", "puuid"): """
+CREATE TABLE IF NOT EXISTS player_names (
+    puuid       TEXT NOT NULL REFERENCES players (puuid) ON DELETE CASCADE,
+    game_name   TEXT NOT NULL,
+    tag_line    TEXT NOT NULL,
+    PRIMARY KEY (puuid, game_name, tag_line)
+);
+CREATE INDEX IF NOT EXISTS player_names_lookup ON player_names (lower(game_name), lower(tag_line));
+""",
+    ("frames", "game_creation"): "ALTER TABLE frames ADD COLUMN IF NOT EXISTS game_creation TIMESTAMPTZ;",
+    ("events", "game_creation"): "ALTER TABLE events ADD COLUMN IF NOT EXISTS game_creation TIMESTAMPTZ;",
+    ("players", "rank_checked_at"): "ALTER TABLE players ADD COLUMN IF NOT EXISTS rank_checked_at TIMESTAMPTZ;",
+    ("frontier", "attempts"): "ALTER TABLE frontier ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;",
+    ("frontier", "checked_at"): "ALTER TABLE frontier ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ DEFAULT now();",
+    ("rejected_matches", "match_id"): """
+CREATE TABLE IF NOT EXISTS rejected_matches (
+    match_id    TEXT PRIMARY KEY,
+    season      INTEGER NOT NULL,
+    queue_id    INTEGER NOT NULL
+);
+""",
+}
+UNREADABLE = (OSError, EOFError, zlib.error, KeyError, ValueError)
+MAX_ATTEMPTS = 5
+RECHECK_DAYS = 30
 
 
 def parse_batches(selection: str) -> list[str]:
@@ -118,9 +148,15 @@ class Store:
 
     def _migrate(self) -> None:
         with self._tx() as cursor:
-            cursor.execute("SELECT 1 FROM information_schema.columns WHERE table_name = 'matches' AND column_name = 'batch'")
-            if cursor.fetchone() is None:
-                cursor.execute(MIGRATION)
+            cursor.execute(
+                "SELECT table_name, column_name FROM information_schema.columns"
+                " WHERE table_schema = ANY(current_schemas(false)) AND table_name = ANY(%s)",
+                ([table for table, _ in MIGRATIONS],),
+            )
+            present = {(row["table_name"], row["column_name"]) for row in cursor.fetchall()}
+            for wanted, statement in MIGRATIONS.items():
+                if wanted not in present:
+                    cursor.execute(statement)
 
     def _apply_timescale(self) -> None:
         if not self.settings.timescale:
@@ -129,7 +165,13 @@ class Store:
             with self._tx() as cursor:
                 cursor.execute(TIMESCALE.read_text(encoding="utf-8"))
         except psycopg.Error as exc:
-            logger.info("timescale setup skipped: %s", exc)
+            level = logging.WARNING if self._timescale_available() else logging.INFO
+            logger.log(level, "timescale setup skipped: %s", exc)
+
+    def _timescale_available(self) -> bool:
+        with self._tx() as cursor:
+            cursor.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'timescaledb'")
+            return cursor.fetchone() is not None
 
     def _schema_ready(self) -> bool:
         with self._tx() as cursor:
@@ -207,7 +249,7 @@ class Store:
                 (timeline.get("info", {}).get("windowMinutes"), match_id),
             )
 
-    def save_match(self, match: dict, source: str = CRAWL, batch: str | None = None) -> bool:
+    def save_match(self, match: dict, source: str | None = None, batch: str | None = None) -> bool:
         info = match["info"]
         match_id = match["metadata"]["matchId"]
         patch = ".".join(str(info.get("gameVersion", "")).split(".")[:2])
@@ -219,6 +261,7 @@ class Store:
         if not conclusive(info):
             logger.debug("skipping %s, riot ended it as %s", match_id, result)
             return False
+        origin = "" if source is None else ", source=EXCLUDED.source, batch=EXCLUDED.batch"
         _write_json_gz(self.match_path(match_id), match)
         with self._tx() as cursor:
             cursor.execute(
@@ -227,8 +270,7 @@ class Store:
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (match_id) DO UPDATE SET"
                 " platform=EXCLUDED.platform, queue_id=EXCLUDED.queue_id,"
                 " game_creation=EXCLUDED.game_creation, game_duration=EXCLUDED.game_duration,"
-                " patch=EXCLUDED.patch, end_result=EXCLUDED.end_result,"
-                " source=EXCLUDED.source, batch=EXCLUDED.batch",
+                " patch=EXCLUDED.patch, end_result=EXCLUDED.end_result" + origin,
                 (
                     match_id,
                     info.get("platformId"),
@@ -237,7 +279,7 @@ class Store:
                     info.get("gameDuration"),
                     patch,
                     result,
-                    source,
+                    source or CRAWL,
                     batch,
                 ),
             )
@@ -260,6 +302,7 @@ class Store:
                     for p in info["participants"]
                 ],
             )
+        return True
 
     def save_timeline(self, match_id: str, timeline: dict) -> None:
         if not self.has_match(match_id):
@@ -380,11 +423,37 @@ class Store:
             cursor.execute(f"SELECT m.match_id FROM matches m WHERE {clause} ORDER BY m.match_id", params)
             return [row["match_id"] for row in cursor.fetchall()]
 
+    def stored_matches(self, match_ids: list[str]) -> dict[str, bool]:
+        with self._tx() as cursor:
+            cursor.execute(
+                "SELECT m.match_id, EXISTS (SELECT 1 FROM frames f WHERE f.match_id = m.match_id) AS framed"
+                " FROM matches m WHERE m.match_id = ANY(%s)",
+                (list(match_ids),),
+            )
+            return {row["match_id"]: row["framed"] for row in cursor.fetchall()}
+
+    def reject_match(self, match_id: str) -> None:
+        with self._tx() as cursor:
+            cursor.execute(
+                "INSERT INTO rejected_matches (match_id, season, queue_id) VALUES (%s,%s,%s)"
+                " ON CONFLICT (match_id) DO UPDATE SET season=EXCLUDED.season, queue_id=EXCLUDED.queue_id",
+                (match_id, self.settings.season, self.settings.queue_id),
+            )
+
+    def rejected_matches(self, match_ids: list[str]) -> set[str]:
+        with self._tx() as cursor:
+            cursor.execute(
+                "SELECT match_id FROM rejected_matches WHERE match_id = ANY(%s) AND season = %s AND queue_id = %s",
+                (list(match_ids), self.settings.season, self.settings.queue_id),
+            )
+            return {row["match_id"] for row in cursor.fetchall()}
+
     def finished_matches(self, match_ids: list[str]) -> set[str]:
         with self._tx() as cursor:
             cursor.execute(
                 "SELECT m.match_id FROM matches m LEFT JOIN batches b ON b.batch = m.batch"
-                f" WHERE m.match_id = ANY(%s) AND (m.source = '{CRAWL}' OR b.finished_at IS NOT NULL)",
+                f" WHERE m.match_id = ANY(%s) AND (b.finished_at IS NOT NULL"
+                f" OR (m.source = '{CRAWL}' AND EXISTS (SELECT 1 FROM frames f WHERE f.match_id = m.match_id)))",
                 (list(match_ids),),
             )
             return {row["match_id"] for row in cursor.fetchall()}
@@ -537,7 +606,7 @@ class Store:
             cursor.execute(
                 "SELECT p.puuid FROM players p JOIN participations c ON c.puuid = p.puuid"
                 " WHERE p.tier IS NULL GROUP BY p.puuid HAVING COUNT(*) >= %s"
-                " ORDER BY COUNT(*) DESC",
+                " ORDER BY p.rank_checked_at NULLS FIRST, COUNT(*) DESC",
                 (min_games,),
             )
             return [row["puuid"] for row in cursor.fetchall()]
@@ -552,12 +621,18 @@ class Store:
             )
             return [row["puuid"] for row in cursor.fetchall()]
 
-    def push_frontier(self, puuid: str, depth: int, priority: float, requeue: bool = False) -> None:
+    def push_frontier(
+        self, puuid: str, depth: int, priority: float, requeue: bool = False, reorder: bool = False
+    ) -> None:
+        chosen = "EXCLUDED.priority" if reorder else "GREATEST(frontier.priority, EXCLUDED.priority)"
         update = (
             " depth=LEAST(frontier.depth, EXCLUDED.depth),"
-            " priority=GREATEST(frontier.priority, EXCLUDED.priority), state='pending'"
+            f" priority={chosen}, state='pending', attempts=0"
             if requeue
-            else " depth=LEAST(frontier.depth, EXCLUDED.depth), priority=frontier.priority + 1"
+            else " depth=LEAST(frontier.depth, EXCLUDED.depth), priority=frontier.priority + 1,"
+            " state=CASE WHEN frontier.state='out_of_scope'"
+            f" AND frontier.checked_at < now() - INTERVAL '{RECHECK_DAYS} days'"
+            " THEN 'pending' ELSE frontier.state END"
         )
         with self._tx() as cursor:
             cursor.execute(
@@ -583,11 +658,20 @@ class Store:
 
     def mark_frontier(self, puuid: str, state: str) -> None:
         with self._tx() as cursor:
-            cursor.execute("UPDATE frontier SET state=%s WHERE puuid=%s", (state, puuid))
+            cursor.execute(
+                "UPDATE frontier SET state=%(state)s, checked_at=now(),"
+                " attempts=CASE %(state)s WHEN 'error' THEN attempts + 1 WHEN 'done' THEN 0 ELSE attempts END,"
+                " priority=CASE %(state)s WHEN 'done' THEN 0 ELSE priority END WHERE puuid=%(puuid)s",
+                {"state": state, "puuid": puuid},
+            )
 
     def reset_active(self) -> None:
         with self._tx() as cursor:
             cursor.execute("UPDATE frontier SET state='pending' WHERE state='active'")
+
+    def retry_errors(self) -> None:
+        with self._tx() as cursor:
+            cursor.execute("UPDATE frontier SET state='pending' WHERE state='error' AND attempts < %s", (MAX_ATTEMPTS,))
 
     def frontier_counts(self) -> dict[str, int]:
         with self.conn.cursor() as cursor:

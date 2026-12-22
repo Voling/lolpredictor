@@ -70,7 +70,7 @@ def enqueue(settings: Settings | None = None, needed: int = SESSION_GAMES, limit
         if limit is not None:
             order = order.head(limit)
         for rank, row in enumerate(order.itertuples()):
-            store.push_frontier(row.Index, depth=0, priority=BASE_PRIORITY + row.strongest_pair * 1e3 - rank, requeue=True)
+            store.push_frontier(row.Index, depth=0, priority=BASE_PRIORITY + row.strongest_pair * 1e3 - rank, requeue=True, reorder=True)
         counts = store.frontier_counts()
     finally:
         store.close()

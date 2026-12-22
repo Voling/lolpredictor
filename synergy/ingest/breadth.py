@@ -38,7 +38,7 @@ def enqueue(settings: Settings | None = None, min_games: int = MIN_GAMES_IN_POSI
     store = Store(settings)
     try:
         for rank, row in enumerate(wanted.itertuples()):
-            store.push_frontier(row.puuid, depth=0, priority=BASE_PRIORITY - rank, requeue=True)
+            store.push_frontier(row.puuid, depth=0, priority=BASE_PRIORITY - rank, requeue=True, reorder=True)
         counts = store.frontier_counts()
     finally:
         store.close()

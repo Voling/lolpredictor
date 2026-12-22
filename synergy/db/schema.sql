@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS players (
     depth           INTEGER,
     in_scope        BOOLEAN DEFAULT TRUE,
     discovered_at   TIMESTAMPTZ DEFAULT now(),
-    crawled_at      TIMESTAMPTZ
+    crawled_at      TIMESTAMPTZ,
+    rank_checked_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS players_riot_id ON players (riot_id);
 CREATE INDEX IF NOT EXISTS players_name_lower ON players (lower(game_name), lower(tag_line));
@@ -83,7 +84,7 @@ CREATE TABLE IF NOT EXISTS frames (
     health          INTEGER,
     health_max      INTEGER,
     movement_speed  INTEGER,
-    PRIMARY KEY (match_id, puuid, minute)
+    PRIMARY KEY (match_id, puuid, minute, game_creation)
 );
 CREATE INDEX IF NOT EXISTS frames_player_minute ON frames (puuid, minute);
 
@@ -108,7 +109,7 @@ CREATE TABLE IF NOT EXISTS events (
     killer_team_id  SMALLINT,
     kill_type       TEXT,
     monster_sub_type TEXT,
-    PRIMARY KEY (match_id, event_index)
+    PRIMARY KEY (match_id, event_index, game_creation)
 );
 CREATE INDEX IF NOT EXISTS events_type ON events (type, minute);
 CREATE INDEX IF NOT EXISTS events_actor ON events (actor);
@@ -117,6 +118,14 @@ CREATE TABLE IF NOT EXISTS frontier (
     puuid       TEXT PRIMARY KEY,
     depth       INTEGER,
     priority    DOUBLE PRECISION,
-    state       TEXT DEFAULT 'pending'
+    state       TEXT DEFAULT 'pending',
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    checked_at  TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS frontier_state ON frontier (state, depth, priority DESC);
+
+CREATE TABLE IF NOT EXISTS rejected_matches (
+    match_id    TEXT PRIMARY KEY,
+    season      INTEGER NOT NULL,
+    queue_id    INTEGER NOT NULL
+);
