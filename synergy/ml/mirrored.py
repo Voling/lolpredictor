@@ -28,6 +28,8 @@ DEPTHS = (20, 50)
 SMALLEST_SLICE = 2000
 SMALLEST_REFIT = 20000
 DEAD_SPREAD = 1e-3
+NEWEST_SHARE = 0.2
+SMALLEST_BY_DATE = 200
 VALIDATION_SHARE = 0.125
 EVENT_VALUES = {"kill": 450.0, "plate": 175.0, "building": 300.0}
 TARGETS = ("gold", "events")
@@ -544,6 +546,37 @@ def chosen_ridge(core: tuple[np.ndarray, np.ndarray], check: tuple[np.ndarray, n
     return {"validation": chosen[0], "penalty": chosen[1], "core": chosen[2], "weights": weights, "middle": pooled}
 
 
+def older_and_newest(settings: Settings, match_id: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    path = settings.processed_dir / "participations.parquet"
+    if not path.exists() or "game_creation" not in pq.read_schema(path).names:
+        return None
+    played = pd.read_parquet(path, columns=["match_id", "game_creation"]).drop_duplicates("match_id").set_index("match_id")["game_creation"]
+    when = played.reindex(match_id[rows]).to_numpy(dtype=float)
+    rows, when = rows[np.isfinite(when)], when[np.isfinite(when)]
+    if len(rows) < SMALLEST_BY_DATE or when.min() == when.max():
+        return None
+    ordered = rows[np.argsort(when, kind="stable")]
+    cut = int(len(ordered) * (1.0 - NEWEST_SHARE))
+    return np.sort(ordered[:cut]), np.sort(ordered[cut:])
+
+
+def newest_held_out(reduced: np.ndarray, gold: np.ndarray, blue: np.ndarray, red: np.ndarray, older: np.ndarray, newest: np.ndarray, seed: int) -> dict[str, float]:
+    core, check = validation_split(older, seed)
+    out = {}
+    for index, name in enumerate(POSITIONS):
+        designs = [reduced[rows, blue[rows, index]].astype(np.float32) - reduced[rows, red[rows, index]].astype(np.float32) for rows in (core, check, newest)]
+        values = [gold[rows, blue[rows, index]] - gold[rows, red[rows, index]] for rows in (core, check, newest)]
+        spread = designs[0].std(axis=0)
+        dead = spread < DEAD_SPREAD
+        spread[dead] = 1.0
+        for design in designs:
+            design[:, dead] = 0.0
+            design /= spread
+        found = chosen_ridge((designs[0], values[0]), (designs[1], values[1]))
+        out[name] = round(explained(values[2], found["middle"] + designs[2] @ found["weights"].astype(np.float32)), 5)
+    return out
+
+
 def fit_positions(
     settings: Settings | None = None,
     stream: str = "stream.npz",
@@ -609,9 +642,14 @@ def fit_positions(
         columns=np.array(columns),
         positions=np.array(list(POSITIONS)),
     )
+    dated = older_and_newest(settings, basis["match_id"], np.array(sorted(set(fit) | set(test))))
+    newest = newest_held_out(reduced, gold, blue, red, *dated, seed) if dated is not None else {}
+    if newest:
+        print(f"  fitted on the older matches, held out r2 on the newest {NEWEST_SHARE:.0%}: {newest}", flush=True)
     report = {
         "minute": settings.target_minute,
         "held_out": held,
+        "held_out_newest": newest,
         "validation": validated,
         "penalty": penalties,
         "scale": {name: round(float(scale[index]), 3) for index, name in enumerate(POSITIONS)},

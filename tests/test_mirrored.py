@@ -309,3 +309,22 @@ def test_the_held_out_matches_never_reach_the_seat_weights(monkeypatch, tmp_path
 
     # then
     assert np.allclose(first["weights"], second["weights"]) and np.allclose(first["scale"], second["scale"])
+
+
+def test_the_newest_matches_are_scored_by_weights_fitted_on_the_older_ones_only(monkeypatch, tmp_path):
+    # given
+    cells, gold = _world(5)
+    when = np.random.default_rng(3).permutation(len(cells))
+    gold[when >= 1200] = np.random.default_rng(4).normal(size=(300, 10)) * 300.0
+    settings, basis = _loaded(monkeypatch, tmp_path, cells, gold)
+    pd.DataFrame({"match_id": np.repeat(basis["match_id"], 10), "game_creation": np.repeat(when, 10)}).to_parquet(
+        settings.processed_dir / "participations.parquet", index=False
+    )
+
+    # when
+    older, newest = mirrored.older_and_newest(settings, basis["match_id"], np.arange(len(cells)))
+    report = mirrored.fit_positions(settings)
+
+    # then
+    assert when[older].max() < when[newest].min() and len(newest) == 300
+    assert max(report["held_out_newest"].values()) < 0.0 < min(report["held_out"].values())
