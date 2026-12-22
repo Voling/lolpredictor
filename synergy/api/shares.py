@@ -28,8 +28,7 @@ def stamp(state: dict | None, now: float = 0.0) -> str:
 
 def pulled_since(then: dict, now: dict) -> list[str]:
     def finished(stamps: dict, puuid: str) -> int:
-        status, _, moment = str(stamps.get(puuid) or "").partition("@")
-        return int(moment or 0) if status == READY else 0
+        return int(str(stamps.get(puuid) or "").partition("@")[2] or 0)
 
     return [puuid for puuid in now if finished(now, puuid) > finished(then, puuid)]
 
