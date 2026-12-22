@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import random
 import re
 import threading
@@ -35,6 +36,8 @@ RIOT_BUSY = "Busy, try again in a minute."
 RIOT_DOWN = "Riot isn't answering us right now. Try again later."
 RIOT_REFUSED = "Riot refused that request. Check the name and tag."
 UNREACHABLE = "We couldn't reach Riot. Try again later."
+KEYS_DOWN = "We couldn't check your sign in. Try again in a moment."
+KNOWN_GOOD = "/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5"
 CONFLICT_TRIES = 3
 CHARGED, DUPLICATE, FULL = "charged", "duplicate", "full"
 
@@ -71,7 +74,15 @@ class NotFound(RiotRefused):
     pass
 
 
+class BadRiotId(LinkError):
+    pass
+
+
 class Busy(Exception):
+    pass
+
+
+class SignInUnavailable(Busy):
     pass
 
 
@@ -97,14 +108,16 @@ class SigningKeys:
         if kid not in self.keys and self._due():
             try:
                 found = {item["kid"]: jwt.PyJWK(item).key for item in self.fetch().get("keys", []) if "kid" in item}
-            except Exception:
+            except Exception as exc:
                 self.failed = self.clock()
-                raise
+                raise SignInUnavailable(KEYS_DOWN) from exc
             if not found:
                 self.failed = self.clock()
-                raise jwt.InvalidKeyError("the pool published no signing keys")
+                raise SignInUnavailable(KEYS_DOWN)
             self.keys, self.loaded, self.failed = found, self.clock(), None
         if kid not in self.keys:
+            if self.failed is not None:
+                raise SignInUnavailable(KEYS_DOWN)
             raise jwt.InvalidKeyError("unknown signing key")
         return self.keys[kid]
 
@@ -118,9 +131,7 @@ class TokenVerifier:
             raise AuthError("Sign in first.")
         try:
             key = self.keys(token)
-        except (httpx.HTTPError, ValueError) as exc:
-            raise AuthError("We couldn't check your sign in. Try again in a moment.") from exc
-        except jwt.PyJWTError as exc:
+        except (jwt.PyJWTError, ValueError) as exc:
             raise AuthError("Your sign in expired. Sign in again.") from exc
         try:
             claims = jwt.decode(token, key, algorithms=["RS256"], issuer=self.issuer, options={"require": ["exp", "iss", "sub", "token_use"]})
@@ -143,7 +154,7 @@ def cognito_verifier(settings: Settings) -> TokenVerifier:
 
 
 def request_key(kind: str, day: str, *parts) -> str:
-    text = "|".join([kind, day, *(" ".join(str(part or "").lower().split()) for part in parts)])
+    text = json.dumps([kind, day, *(" ".join(str(part or "").lower().split()) for part in parts)])
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:40]
 
 
@@ -489,7 +500,7 @@ class RiotAccounts:
         self.account_host = f"https://{region}.api.riotgames.com"
         self.platform_host = f"https://{platform}.api.riotgames.com"
 
-    def _ask(self, route: str, *urls: str) -> list:
+    def _ask(self, route: str, *urls: str, typed: bool = False) -> list:
         key = self.key()
         held = self.limiter.held(key)
         if held:
@@ -497,14 +508,23 @@ class RiotAccounts:
         wait = self.limiter.take(route, len(urls))
         if wait:
             raise RateLimited(wait)
-        return [self._get(route, url, key) for url in urls]
+        return [self._get(route, url, key, typed) for url in urls]
 
-    def _get(self, route: str, url: str, key: str):
+    def _refuse_typed(self, key: str):
+        wait = self.limiter.take(self.platform)
+        if wait:
+            raise RateLimited(wait)
+        self._get(self.platform, f"{self.platform_host}{KNOWN_GOOD}", key)
+        raise RiotRefused(RIOT_REFUSED)
+
+    def _get(self, route: str, url: str, key: str, typed: bool = False):
         try:
             response = self.client.get(url, headers={"X-Riot-Token": key})
         except httpx.HTTPError as exc:
             raise LinkError(UNREACHABLE) from exc
         status = response.status_code
+        if status == 403 and typed:
+            self._refuse_typed(key)
         if status in (401, 403):
             held = self.limiter.trip(key, status)
             getattr(self.key, "forget", lambda: None)()
@@ -519,14 +539,17 @@ class RiotAccounts:
             raise RiotRefused(RIOT_REFUSED)
         if status != 200:
             raise LinkError(UNREACHABLE)
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise LinkError(UNREACHABLE) from exc
 
     def _match_url(self, match_id: str) -> str:
         return f"{self.account_host}/lol/match/v5/matches/{quote(match_id, safe='')}"
 
     def account(self, riot_id: str) -> dict:
-        name, _, tag = riot_id.partition("#")
-        return self._ask(self.region, f"{self.account_host}/riot/account/v1/accounts/by-riot-id/{quote(name, safe='')}/{quote(tag, safe='')}")[0]
+        name, _, tag = riot_id_of(riot_id).partition("#")
+        return self._ask(self.region, f"{self.account_host}/riot/account/v1/accounts/by-riot-id/{quote(name, safe='')}/{quote(tag, safe='')}", typed=True)[0]
 
     def account_by_puuid(self, puuid: str) -> dict:
         return self._ask(self.region, f"{self.account_host}/riot/account/v1/accounts/by-puuid/{quote(puuid, safe='')}")[0]
@@ -568,8 +591,8 @@ def ssm_key(name: str):
 def riot_id_of(text: str) -> str:
     riot_id = " ".join(str(text or "").split())
     name, mark, tag = riot_id.partition("#")
-    if not mark or not name.strip() or not tag.strip() or len(riot_id) > 40:
-        raise LinkError("Enter your Riot ID as name#tag.")
+    if not mark or not name.strip(". ") or not tag.strip(". ") or "#" in tag or len(riot_id) > 40:
+        raise BadRiotId("Enter your Riot ID as name#tag.")
     return f"{name.strip()}#{tag.strip()}"
 
 
@@ -601,8 +624,8 @@ class Accounts:
     def day(self) -> str:
         return f"{datetime.fromtimestamp(self.clock(), timezone.utc):%Y-%m-%d}"
 
-    def _day(self, kind: str) -> tuple[str, int]:
-        return f"{kind}#{self.day()}", int(self.clock()) + 2 * DAY
+    def _day(self, kind: str, day: str | None = None) -> tuple[str, int]:
+        return f"{kind}#{day or self.day()}", int(self.clock()) + 2 * DAY
 
     def visitor_riot_calls(self, calls: int) -> bool:
         now = int(self.clock())
@@ -610,13 +633,13 @@ class Accounts:
             raise RiotBusy(RIOT_BUSY)
         return True
 
-    def _attempt(self, user: str) -> None:
-        key, expires = self._day("links")
+    def _attempt(self, user: str, day: str) -> None:
+        key, expires = self._day("links", day)
         if self.table.add(self._user(user), key, 1, self.attempts, expires) is None:
             raise QuotaExceeded(f"You can try linking {self.attempts} times a day. Try again tomorrow.")
 
-    def _give_back_attempt(self, user: str) -> None:
-        key, expires = self._day("links")
+    def _give_back_attempt(self, user: str, day: str) -> None:
+        key, expires = self._day("links", day)
         self.table.add(self._user(user), key, -1, self.attempts + 1, expires)
 
     def link(self, user: str) -> dict:
@@ -649,12 +672,13 @@ class Accounts:
         pending = self._pending(link)
         if pending and pending["riot_id"].lower() == riot_id.lower():
             return self.status(user)
-        self._attempt(user)
+        day = self.day()
+        self._attempt(user, day)
         try:
             account = self.riot.account(riot_id)
             current = self.riot.icon(account["puuid"])
         except RateLimited:
-            self._give_back_attempt(user)
+            self._give_back_attempt(user, day)
             raise
         puuid = account["puuid"]
         now = int(self.clock())
@@ -718,10 +742,10 @@ class Accounts:
     def _full(self, user: str) -> QuotaExceeded:
         return QuotaExceeded(f"You have {self.status(user)['remaining']} of {self.daily} duo checks left today.")
 
-    def spend(self, user: str, count: int, request: str | None = None) -> tuple[int, bool]:
+    def spend(self, user: str, count: int, request: str | None = None, day: str | None = None) -> tuple[int, bool]:
         if count > self.daily:
             raise QuotaExceeded(f"You can check {self.daily} duos a day.")
-        key, expires = self._day("duos")
+        key, expires = self._day("duos", day)
         if request and REQUEST.match(request):
             outcome = self.table.charge(self._user(user), key, f"request#{request}", count, self.daily, expires)
             if outcome == FULL:
@@ -732,11 +756,32 @@ class Accounts:
             raise self._full(user)
         return self.daily - used, True
 
-    def refund(self, user: str, count: int, request: str | None = None) -> None:
-        key, expires = self._day("duos")
-        self.table.add(self._user(user), key, -count, self.daily + count, expires)
+    def _settle(self, pk: str, request: str | None, paid: int, expires: int) -> None:
         if request and REQUEST.match(request):
-            self.table.delete(self._user(user), f"request#{request}")
+            if paid:
+                self.table.put(pk, f"request#{request}", {"paid": paid, "expires": expires})
+            else:
+                self.table.delete(pk, f"request#{request}")
+
+    def _pay_rest(self, pk: str, owed: int, request: str, day: str, limit: int, full) -> int:
+        paid = (self.table.get(pk, f"request#{request}") or {}).get("paid")
+        if paid is None or owed <= paid:
+            return 0
+        key, expires = self._day("duos", day)
+        if not self.table.put_if(pk, f"request#{request}", {"paid": owed, "expires": expires}, {"paid": paid}):
+            return 0
+        if self.table.add(pk, key, owed - paid, limit, expires) is None:
+            self._settle(pk, request, paid, expires)
+            raise full(pk)
+        return owed - paid
+
+    def refund(self, user: str, count: int, request: str | None = None, day: str | None = None, paid: int = 0) -> None:
+        key, expires = self._day("duos", day)
+        self._settle(self._user(user), request, paid, expires)
+        self.table.add(self._user(user), key, -count, self.daily + count, expires)
+
+    def pay_rest(self, user: str, owed: int, request: str, day: str) -> int:
+        return self._pay_rest(self._user(user), owed, request, day, self.daily, lambda _: self._full(user))
 
     def _visitor_key(self) -> bytes:
         riot_key = getattr(self.riot, "key", None)
@@ -753,10 +798,10 @@ class Accounts:
         used = int((self.table.get(visitor, key) or {}).get("used", 0))
         return QuotaExceeded(f"You have {max(0, self.visitor_duos - used)} of {self.visitor_duos} duo checks left today. Sign in for more.")
 
-    def visitor_spend(self, visitor: str, count: int, request: str | None = None) -> bool:
+    def visitor_spend(self, visitor: str, count: int, request: str | None = None, day: str | None = None) -> bool:
         if count > self.visitor_duos:
             raise QuotaExceeded(f"You can check {self.visitor_duos} duos a day. Sign in for more.")
-        key, expires = self._day("duos")
+        key, expires = self._day("duos", day)
         if request and REQUEST.match(request):
             outcome = self.table.charge(visitor, key, f"request#{request}", count, self.visitor_duos, expires)
             if outcome == DUPLICATE:
@@ -766,19 +811,26 @@ class Accounts:
         elif self.table.add(visitor, key, count, self.visitor_duos, expires) is None:
             raise self._visitor_full(visitor)
         if self.table.add(ANONYMOUS, key, count, self.anonymous_duos, expires) is None:
-            self._give_back_visitor(visitor, count, request)
+            self._give_back_visitor(visitor, count, request, day)
             raise QuotaExceeded(EVERYONE_FULL)
         return True
 
-    def _give_back_visitor(self, visitor: str, count: int, request: str | None) -> None:
-        key, expires = self._day("duos")
+    def _give_back_visitor(self, visitor: str, count: int, request: str | None, day: str | None, paid: int = 0) -> None:
+        key, expires = self._day("duos", day)
+        self._settle(visitor, request, paid, expires)
         if count:
             self.table.add(visitor, key, -count, self.visitor_duos + count, expires)
-        if request and REQUEST.match(request):
-            self.table.delete(visitor, f"request#{request}")
 
-    def visitor_refund(self, visitor: str, count: int, request: str | None = None) -> None:
-        self._give_back_visitor(visitor, count, request)
+    def visitor_refund(self, visitor: str, count: int, request: str | None = None, day: str | None = None, paid: int = 0) -> None:
+        self._give_back_visitor(visitor, count, request, day, paid)
         if count:
-            key, expires = self._day("duos")
+            key, expires = self._day("duos", day)
             self.table.add(ANONYMOUS, key, -count, self.anonymous_duos + count, expires)
+
+    def visitor_pay_rest(self, visitor: str, owed: int, request: str, day: str) -> int:
+        more = self._pay_rest(visitor, owed, request, day, self.visitor_duos, self._visitor_full)
+        key, expires = self._day("duos", day)
+        if more and self.table.add(ANONYMOUS, key, more, self.anonymous_duos, expires) is None:
+            self._give_back_visitor(visitor, more, request, day, owed - more)
+            raise QuotaExceeded(EVERYONE_FULL)
+        return more

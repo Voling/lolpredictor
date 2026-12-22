@@ -1,11 +1,12 @@
 import gzip
 import json
+import time
 
 import pytest
 
 from synergy.api.accounts import LocalTable, NotFound
 from synergy.api.downloads import JOBS, NO_GAMES, NONE_FETCHED, GameStore, NoGames
-from synergy.api.evaluate import EVAL, FAILED, PLAYER, READY, REQUESTED, RUNNING, SYSTEM, Progress, Superseded
+from synergy.api.evaluate import EVAL, FAILED, PLAYER, READY, REQUESTED, RUNNING, SYSTEM, Progress, Superseded, day_of, written_key
 from synergy.config import Settings
 from synergy.worker import Interrupted, claim, fetch_games, run_claimed
 
@@ -85,7 +86,7 @@ def test_without_a_job_the_evaluator_lists_the_games_itself_and_stores_new_ones_
     # then
     assert [match_id for match_id, _, _ in games] == ["NA1_1", "NA1_2"] and games[0][2] == {"info": {"frames": [1]}}
     assert riot.calls == [("ids", "ranked", 50), ("game", "NA1_2")]
-    assert "games/NA1_2.json.gz" in s3.objects and table.get("evaluated", "bytes")["used"] == len(s3.objects["games/NA1_2.json.gz"])
+    assert "games/NA1_2.json.gz" in s3.objects and table.get("evaluated", written_key(day_of(time.time())))["used"] == len(s3.objects["games/NA1_2.json.gz"])
     assert seen == [("fetching", 0, 50), ("fetching", 1, 2), ("fetching", 2, 2)]
 
 

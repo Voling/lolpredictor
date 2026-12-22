@@ -31,11 +31,12 @@ class EvaluatedPlayers:
         return found["puuid"] if found else None
 
     def state(self, puuid: str) -> dict | None:
-        from ..api.evaluate import EVAL, READY
+        from ..api.evaluate import EVAL, last_ready
 
         found = self.table.get(EVAL, puuid)
-        if found and found.get("status") == READY and int(found.get("expires", 0)) > int(self.clock()):
-            return found
+        held = last_ready(found)
+        if int(held.get("served_until", 0)) > int(self.clock()):
+            return {**found, "finished": held["served"]}
         return None
 
     def find(self, riot_id: str) -> tuple[dict, dict] | None:

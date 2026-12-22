@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from .accounts import DAY, TIMEOUT, LinkError, LocalTable, NotFound, RateLimited, RiotRefused
-from .evaluate import EVAL, FAILED, GAMES, JOBS, PLAYER, REQUESTED, STORE, SYSTEM, SYSTEM_PROBLEM, Progress, fail_evaluation
+from .evaluate import EVAL, FAILED, GAMES, JOBS, PLAYER, REQUESTED, STORE, SYSTEM, SYSTEM_PROBLEM, WAITING, Progress, Superseded, day_of, fail_waiting, written_key
 from .limiter import patiently, riot_client
 
 logger = logging.getLogger(__name__)
@@ -21,10 +21,12 @@ RANKED = "ranked"
 GAME_PREFIX = "games/"
 BATCH = 10
 JOB_DAYS = 2
+STORE_DAYS = 5
 RETRY_SECONDS = 2.0
 LONGEST_WAIT = 900
 SHORTEST_WAIT = 5
 HISTORY_CACHE = "history_cache"
+LOST_SHARE = 10
 NO_GAMES = "Riot returned no ranked games for this player."
 NONE_FETCHED = "We couldn't pull any of this player's games from Riot. Try again later."
 STORE_FULL = "Our game store is full right now. Try again tomorrow."
@@ -73,7 +75,8 @@ class GameStore:
     def write(self, match_id: str, match: dict, timeline: dict) -> int:
         body = packed(match, timeline)
         self.client.put_object(Bucket=self.bucket, Key=self.key(match_id), Body=body, ContentType="application/json", ContentEncoding="gzip")
-        self.table.add(STORE, "bytes", len(body), 1 << 62, int(time.time()) + 3 * DAY)
+        now = time.time()
+        self.table.add(STORE, written_key(day_of(now)), len(body), 1 << 62, int(now) + STORE_DAYS * DAY)
         return len(body)
 
 
@@ -98,22 +101,44 @@ class FolderStore:
         return len(body)
 
 
-def orchestrate(puuid: str, riot, table, store, send, launch, store_full=lambda: False, clock=time.time, new_job=lambda: uuid.uuid4().hex) -> dict | None:
-    progress = Progress(table, puuid, clock)
+def _settled(table, puuid: str, message_id: str | None) -> bool:
+    state = table.get(EVAL, puuid)
+    if not state:
+        return False
+    if state.get("status") not in WAITING or state.get("task"):
+        return True
+    job = table.get(JOBS, puuid) or {}
+    current = int(job.get("started", 0) or 0) >= int(state.get("started", 0) or 0)
+    return current and message_id is not None and job.get("message", message_id) != message_id
+
+
+def orchestrate(puuid: str, riot, table, store, send, launch, store_full=lambda: False, clock=time.time, new_job=lambda: uuid.uuid4().hex, message_id: str | None = None) -> dict | None:
+    if _settled(table, puuid, message_id):
+        logger.info("dropping a repeated request for %s, it is done or already under way", puuid[:8])
+        return None
+    try:
+        return _orchestrated(puuid, riot, table, store, send, launch, store_full, clock, new_job, message_id)
+    except Superseded:
+        logger.info("dropping the request for %s, its evaluation moved on", puuid[:8])
+        return None
+
+
+def _orchestrated(puuid: str, riot, table, store, send, launch, store_full, clock, new_job, message_id: str | None) -> dict | None:
+    progress = Progress(table, puuid, clock, guarded=True)
     progress.step("fetching", 0, GAMES)
     ids = [str(match_id) for match_id in riot.match_ids(puuid, RANKED, GAMES)]
     if not ids:
-        fail_evaluation(table, puuid, NO_GAMES, PLAYER, clock)
+        fail_waiting(table, puuid, NO_GAMES, PLAYER, clock)
         return None
     missing = [match_id for match_id in ids if not store.has(match_id)]
     if missing and store_full():
         logger.warning("the game store is full, keeping the %s cached games before %s", ids.index(missing[0]), missing[0])
         ids, missing = ids[: ids.index(missing[0])], []
         if not ids:
-            fail_evaluation(table, puuid, STORE_FULL, SYSTEM, clock)
+            fail_waiting(table, puuid, STORE_FULL, SYSTEM, clock)
             return None
     now = int(clock())
-    job = {"job": new_job(), "ids": json.dumps(ids), "total": len(ids), "expected": len(missing), "started": now, "expires": now + JOB_DAYS * DAY}
+    job = {"job": new_job(), "ids": json.dumps(ids), "total": len(ids), "expected": len(missing), "started": now, "expires": now + JOB_DAYS * DAY, **({"message": message_id} if message_id else {})}
     table.put(JOBS, puuid, job)
     progress.step("fetching", len(ids) - len(missing), len(ids))
     if not missing:
@@ -143,25 +168,31 @@ def download(message: dict, message_id: str, riot, table, store, launch, clock=t
     _counted(table, puuid, job, match_id, dead, message_id, launch, clock)
 
 
-def _counted(table, puuid: str, job: str, match_id: str, dead: bool, message_id: str, launch, clock) -> None:
-    found = table.collect(JOBS, puuid, ["done", "missing"] if dead else ["done"], match_id, {"job": job})
+def _counted(table, puuid: str, job: str, match_id: str, dead: bool, message_id: str, launch, clock, lost: bool = False) -> None:
+    found = table.collect(JOBS, puuid, ["done", *(["missing"] if dead else []), *(["lost"] if lost else [])], match_id, {"job": job})
     if found is None:
         return
     done, total, expected = len(found.get("done") or ()), int(found["total"]), int(found["expected"])
     table.raise_to(EVAL, puuid, "done", total - expected + done, {"step": "fetching"}, also={"updated": int(clock())})
     if done >= expected and table.flag(JOBS, puuid, "launched", message_id, unless="sent"):
-        if len(found.get("missing") or ()) >= total:
-            fail_evaluation(table, puuid, NONE_FETCHED, PLAYER, clock)
+        gone, passing = len(found.get("missing") or ()), len(found.get("lost") or ())
+        if passing > max(1, total // LOST_SHARE) or (passing and gone >= total):
+            fail_waiting(table, puuid, SYSTEM_PROBLEM, SYSTEM, clock)
+            return
+        if gone >= total:
+            fail_waiting(table, puuid, NONE_FETCHED, PLAYER, clock)
             return
         launch(puuid)
         table.raise_to(JOBS, puuid, "sent", int(clock()), {"job": job})
 
 
-def abandon_history(table, body: dict, error: Exception, clock=time.time) -> None:
+def abandon_history(table, body: dict, error: Exception, clock=time.time, message_id: str | None = None) -> None:
+    if _settled(table, body["puuid"], message_id):
+        return
     if isinstance(error, NotFound):
-        fail_evaluation(table, body["puuid"], NO_GAMES, PLAYER, clock)
+        fail_waiting(table, body["puuid"], NO_GAMES, PLAYER, clock)
     else:
-        fail_evaluation(table, body["puuid"], SYSTEM_PROBLEM, SYSTEM, clock)
+        fail_waiting(table, body["puuid"], SYSTEM_PROBLEM, SYSTEM, clock)
 
 
 def abandon_download(table, body: dict, message_id: str, error: Exception, launch, clock=time.time) -> None:
@@ -171,9 +202,9 @@ def abandon_download(table, body: dict, message_id: str, error: Exception, launc
         return
     if isinstance(error, LinkError) and match_id:
         logger.warning("skipping %s, Riot kept failing", match_id)
-        _counted(table, puuid, job, match_id, True, message_id, launch, clock)
-    else:
-        fail_evaluation(table, puuid, SYSTEM_PROBLEM, SYSTEM, clock)
+        _counted(table, puuid, job, match_id, True, message_id, launch, clock, lost=not isinstance(error, RiotRefused))
+    elif not current.get("sent"):
+        fail_waiting(table, puuid, SYSTEM_PROBLEM, SYSTEM, clock)
 
 
 def _body(record: dict) -> dict | None:
