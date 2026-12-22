@@ -8,13 +8,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy import sparse
 
-from ..ml.movement import best_kappa
+from ..ml.movement import KAPPA_BOUNDS, best_kappa
 from .positions import KEY
 
 FALLBACK_KAPPA = 8.0
 MIN_PLAYERS = 50
 MIN_GAMES = 5
 KAPPA_FLOOR = 3.0
+KAPPA_CEILING = KAPPA_BOUNDS[1]
 CHUNK_SEATS = 65_536
 SINGLE = ["all"]
 
@@ -103,8 +104,18 @@ def moment_kappa(counts: np.ndarray, index: SeatIndex, step: int, by_position: b
     between = mean.var(axis=0) - (within / played).mean(axis=0)
     pooled_between = float(between.sum())
     if pooled_between <= 0.0:
-        return FALLBACK_KAPPA
-    return max(float(within.mean(axis=0).sum()) / pooled_between, KAPPA_FLOOR)
+        return KAPPA_CEILING
+    return min(max(float(within.mean(axis=0).sum()) / pooled_between, KAPPA_FLOOR), KAPPA_CEILING)
+
+
+def exposure_kappas(counts: np.ndarray, index: SeatIndex, unit: float = 1.0) -> list[float]:
+    kappas = []
+    for step in range(counts.shape[1]):
+        met = np.asarray(counts[:, step], dtype=float).reshape(len(counts), -1).sum(axis=1) / unit
+        played = met > 0
+        per_game = float(met[played].mean()) if played.any() else 1.0
+        kappas.append(moment_kappa(counts, index, step, by_position=True) * per_game)
+    return kappas
 
 
 @dataclass

@@ -80,6 +80,29 @@ class TimelineEncoder(nn.Module):
         return nn.functional.normalize(self.head(encoded[:, 0]), dim=-1)
 
 
+def saved_encoder(saved: dict, regions: int, event_regions: int) -> TimelineEncoder:
+    config, state = saved["config"], saved["state_dict"]
+    encoder = TimelineEncoder(
+        regions=regions,
+        event_regions=event_regions,
+        numeric=int(config["numeric"]),
+        minutes=int(config["minutes"]),
+        champions=int(state["champion_embedding.weight"].shape[0]),
+        roles=int(state["role_embedding.weight"].shape[0]),
+        dim=int(config["dim"]),
+        embed_dim=int(config["embed_dim"]),
+        layers=int(config["layers"]),
+        identity_conditioning=bool(config.get("identity_conditioning", False)),
+    )
+    encoder.load_state_dict(state)
+    return encoder
+
+
+def saved_indices(saved: dict, names: str, values: list[str]) -> torch.Tensor:
+    known = {name: index for index, name in enumerate(saved["config"].get(names) or [])}
+    return torch.tensor([known.get(value, 0) for value in values], dtype=torch.int64)
+
+
 class Adversary(nn.Module):
     def __init__(self, embed_dim: int, classes: int, hidden: int = 128):
         super().__init__()
@@ -104,9 +127,9 @@ def centroid_loss(
     usable = counts[inverse] > 1
     if not usable.any():
         return embeddings.sum() * 0.0
-    anchors = nn.functional.normalize(held_out[usable], dim=-1)
-    logits = anchors @ centroids.T / temperature
-    return nn.functional.cross_entropy(logits, inverse[usable])
+    own = (embeddings * nn.functional.normalize(held_out, dim=-1)).sum(dim=-1, keepdim=True)
+    logits = torch.where(one_hot.bool(), own, embeddings @ centroids.T) / temperature
+    return nn.functional.cross_entropy(logits[usable], inverse[usable])
 
 
 def supervised_contrastive_loss(

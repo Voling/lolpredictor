@@ -57,7 +57,7 @@ KIND_INDEX = {name: index for index, name in enumerate(KINDS)}
 OTHER = len(KINDS)
 
 FRAME_QUERY = (
-    "SELECT f.match_id, f.puuid, f.minute, f.x, f.y, f.total_gold, f.minions, f.jungle_minions,"
+    "SELECT f.match_id, f.puuid, f.minute, f.x, f.y, f.total_gold, f.minions,"
     " f.level FROM frames f WHERE f.minute < %s AND f.match_id = ANY(%s)"
 )
 EVENT_QUERY = (
@@ -100,7 +100,7 @@ def frame_tracks(settings: Settings, match_ids: list[str], seats: dict) -> dict:
     finally:
         store.close()
     tracks: dict[str, dict] = {}
-    for match_id, puuid, minute, x, y, gold, minions, jungle, level in rows:
+    for match_id, puuid, minute, x, y, gold, minions, level in rows:
         entry = seats.get(match_id)
         if entry is None:
             continue
@@ -122,10 +122,15 @@ def frame_tracks(settings: Settings, match_ids: list[str], seats: dict) -> dict:
             continue
         spot["xy"][seat, minute] = (float(x or 0.0), float(y or 0.0))
         spot["gold"][seat, minute] = float(gold or 0.0)
-        spot["cs"][seat, minute] = float(minions or 0.0) - float(jungle or 0.0)
+        spot["cs"][seat, minute] = float(minions or 0.0)
         spot["level"][seat, minute] = int(level or 1)
         spot["known"][seat, minute] = x is not None
     return tracks
+
+
+def minute_farm(cs: np.ndarray, minute: np.ndarray) -> np.ndarray:
+    start = np.minimum(minute, len(cs) - 2)
+    return np.where(start >= 0, cs[start + 1] - cs[np.clip(start, 0, None)], 0.0)
 
 
 def event_rows(settings: Settings, match_ids: list[str]) -> list[tuple]:
@@ -175,16 +180,20 @@ def parsed_inputs(parsed) -> tuple[dict, dict, list[tuple]]:
     return match, spot, events
 
 
-def _seat_points(match: dict, spot: dict, events: list[tuple]) -> tuple[list, list]:
-    seat_of = {puuid: index + 1 for index, puuid in enumerate(match["puuid"])}
-    blue_of = [1 if team == 100 else 0 for team in match["team"]]
+def _seat_anchors(match: dict, spot: dict, events: list[tuple], seat_of: dict[str, int], blue_of: list[int]) -> tuple[dict, dict, dict]:
     levelled = []
     for stamp, kind, actor, victim, assists, x, y in events:
         seat = seat_of.get(victim, 0)
         when = min(max(int(float(stamp or 0) // 60000.0), 0), SPAN - 1)
         level = int(spot["level"][seat - 1, when]) if seat else 1
         levelled.append((stamp, kind, actor, victim, assists, x, y, level))
-    certain, claimed, kills = anchor_points(levelled, seat_of, blue_of)
+    return anchor_points(levelled, seat_of, blue_of)
+
+
+def _seat_points(match: dict, spot: dict, events: list[tuple]) -> tuple[list, list]:
+    seat_of = {puuid: index + 1 for index, puuid in enumerate(match["puuid"])}
+    blue_of = [1 if team == 100 else 0 for team in match["team"]]
+    certain, claimed, kills = _seat_anchors(match, spot, events, seat_of, blue_of)
     points, spans = [], []
     for seat in range(len(match["puuid"])):
         team = 100 if blue_of[seat] else 200
@@ -199,7 +208,8 @@ def _seat_points(match: dict, spot: dict, events: list[tuple]) -> tuple[list, li
     return points, spans
 
 
-def calibrate_sigma(settings: Settings, match_ids: list[str]) -> dict:
+def calibrate_sigma(settings: Settings, match_ids: list[str] | None = None) -> dict:
+    match_ids = _corpus(settings)[:SIGMA_SAMPLE] if match_ids is None else match_ids
     seats = seat_table(settings, match_ids)
     wanted = sorted(seats)
     tracks = frame_tracks(settings, wanted, seats)
@@ -211,8 +221,7 @@ def calibrate_sigma(settings: Settings, match_ids: list[str]) -> dict:
             continue
         seat_of = {puuid: index + 1 for index, puuid in enumerate(match["puuid"])}
         blue_of = [1 if team == 100 else 0 for team in match["team"]]
-        levelled = [(s, k, a, v, ass, x, y, 1) for s, k, a, v, ass, x, y in grouped.get(match_id, [])]
-        _, claimed, kills = anchor_points(levelled, seat_of, blue_of)
+        _, claimed, kills = _seat_anchors(match, spot, grouped.get(match_id, []), seat_of, blue_of)
         for seat in range(SEATS):
             frames_only = known_points(
                 spot["xy"][seat], spot["known"][seat], death_spans(kills.get(seat + 1, [])), [], [],
@@ -299,9 +308,7 @@ def match_stream(settings: Settings, match_ids: list[str]) -> dict:
             mix = bridge_at(points[seat], when, sigma.get(role, sigma["TOP"]))
             masses = region_mass(mix, team)
             masses[dead] = 0.0
-            cs = spot["cs"][seat]
-            floor = floored[tokens]
-            farmed = np.where(floor > 0, cs[floor] - cs[np.clip(floor - 1, 0, None)], 0.0)
+            farmed = minute_farm(spot["cs"][seat], floored[tokens])
             waves = wave_mass(masses, mix, team, role, farmed, dead | (masses.sum(axis=1) == 0))
             order, picked = top_regions(masses)
             live = masses.sum(axis=1) > 0
@@ -365,20 +372,24 @@ def match_stream(settings: Settings, match_ids: list[str]) -> dict:
     }
 
 
+def _corpus(settings: Settings) -> list[str]:
+    store = Store(settings)
+    try:
+        return store.corpus_ids()
+    finally:
+        store.close()
+
+
 def build_stream(
     settings: Settings | None = None, limit: int | None = None, path: str = "stream.npz"
 ) -> dict:
     settings = settings or get_settings()
-    store = Store(settings)
-    try:
-        match_ids = store.corpus_ids()
-    finally:
-        store.close()
+    match_ids = _corpus(settings)
     if limit:
         match_ids = match_ids[:limit]
     calibration = None
     if not (settings.model_dir / SIGMA_FILE).exists():
-        calibration = calibrate_sigma(settings, match_ids[:SIGMA_SAMPLE])
+        calibration = calibrate_sigma(settings)
     built = match_stream(settings, match_ids)
     np.savez_compressed(settings.processed_dir / path, **built)
     return {

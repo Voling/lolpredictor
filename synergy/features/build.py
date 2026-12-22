@@ -9,7 +9,7 @@ import pandas as pd
 from ..chunks import ChunkWriter, merge
 from ..config import Settings, get_settings
 from ..ingest.store import Store, in_season
-from ..ingest.window import truncate_timeline
+from ..ingest.window import read_window
 from .advantage import fit_evaluation, state_rows
 from .complement import complement_table
 from .coupling import couple, coupling_table
@@ -137,14 +137,7 @@ def _extract(settings: Settings, match_ids: list[str], shard: int) -> dict:
             except FileNotFoundError:
                 continue
             rows = participant_rows(match)
-            window = None
-            try:
-                if store.has_window(match_id):
-                    window = store.load_window(match_id)
-                elif store.has_timeline(match_id):
-                    window = truncate_timeline(store.load_timeline(match_id))
-            except FileNotFoundError:
-                window = None
+            window = read_window(store, match_id)
             if window is not None:
                 parsed = ParsedTimeline(match, window)
                 by_puuid = {row["puuid"]: row for row in early_rows(match, window, parsed=parsed)}
@@ -191,13 +184,10 @@ def _extract_tables(settings: Settings, match_ids: list[str], shard: int, names:
         for match_id in match_ids:
             try:
                 match = store.load_match(match_id)
-                if store.has_window(match_id):
-                    window = store.load_window(match_id)
-                elif store.has_timeline(match_id):
-                    window = truncate_timeline(store.load_timeline(match_id))
-                else:
-                    continue
             except FileNotFoundError:
+                continue
+            window = read_window(store, match_id)
+            if window is None:
                 continue
             parsed = ParsedTimeline(match, window)
             for name in names:
@@ -234,6 +224,8 @@ def build_tables(
     reports: bool = True,
     workers: int | None = None,
 ) -> dict[str, pd.DataFrame]:
+    from ..deep.stream import calibrate_sigma
+
     settings = settings or get_settings()
     owned = store is None
     store = store or Store(settings)
@@ -241,6 +233,7 @@ def build_tables(
         settings.processed_dir.mkdir(parents=True, exist_ok=True)
         allowed = qualifying_matches(store, settings)
         wanted = [m for m in store.match_ids() if allowed is None or m in allowed]
+        calibrate_sigma(settings)
         workers = workers if workers is not None else max(1, min(8, (os.cpu_count() or 2) // 2))
         chunks = _split(wanted, workers)
         logger.info("extracting %s matches across %s workers", len(wanted), len(chunks))

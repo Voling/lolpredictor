@@ -22,6 +22,7 @@ REGIONS = [
 ]
 REGION_INDEX = {name: index for index, name in enumerate(REGIONS)}
 MAP_SPAN = 15000.0
+MIDLINE = 14850.0
 LANE_TOLERANCE = 1500.0
 RIVER_TOLERANCE = 900.0
 BASE_RADIUS = 3200.0
@@ -41,7 +42,7 @@ def region_of(x: float, y: float, team: int) -> int:
     if x <= 0 and y <= 0:
         return REGION_INDEX["UNKNOWN"]
     diagonal = x - y
-    progress = (x + y) / MAP_SPAN
+    progress = (x + y) / MIDLINE
     if math.hypot(x, y) < BASE_RADIUS:
         return REGION_INDEX["BASE_OWN" if team == 100 else "BASE_ENEMY"]
     if math.hypot(MAP_SPAN - x, MAP_SPAN - y) < BASE_RADIUS:
@@ -53,10 +54,10 @@ def region_of(x: float, y: float, team: int) -> int:
         return REGION_INDEX[f"LANE_TOP_{depth}"]
     if (y < 3200 and x > 3200) or (x > 11800 and y < 11800):
         return REGION_INDEX[f"LANE_BOT_{depth}"]
-    if abs(x + y - MAP_SPAN) / math.sqrt(2) < RIVER_TOLERANCE:
+    if abs(x + y - MIDLINE) / math.sqrt(2) < RIVER_TOLERANCE:
         return REGION_INDEX["RIVER_BARON" if diagonal < 0 else "RIVER_DRAGON"]
     side = "TOPSIDE" if diagonal < 0 else "BOTSIDE"
-    own_half = (x + y) < MAP_SPAN if team == 100 else (x + y) >= MAP_SPAN
+    own_half = (x + y) < MIDLINE if team == 100 else (x + y) >= MIDLINE
     return REGION_INDEX[f"JUNGLE_{'OWN' if own_half else 'ENEMY'}_{side}"]
 
 
@@ -71,7 +72,7 @@ def regions_of(x, y, team):
 
     blue = team == 100
     diagonal = x - y
-    progress = (x + y) / MAP_SPAN
+    progress = (x + y) / MIDLINE
     shifted = np.where(blue, progress, 2.0 - progress)
     depth = np.where(shifted < 0.85, "OWN", np.where(shifted < 1.15, "NEUTRAL", "ENEMY"))
 
@@ -98,12 +99,12 @@ def regions_of(x, y, team):
             out[hit] = REGION_INDEX[f"{lane}_{name}"]
         todo &= ~mask
 
-    river = np.abs(x + y - MAP_SPAN) / root < RIVER_TOLERANCE
+    river = np.abs(x + y - MIDLINE) / root < RIVER_TOLERANCE
     out[todo & river & (diagonal < 0)] = REGION_INDEX["RIVER_BARON"]
     out[todo & river & (diagonal >= 0)] = REGION_INDEX["RIVER_DRAGON"]
     todo &= ~river
 
-    own = np.where(blue, (x + y) < MAP_SPAN, (x + y) >= MAP_SPAN)
+    own = np.where(blue, (x + y) < MIDLINE, (x + y) >= MIDLINE)
     for half, side in (("OWN", "TOPSIDE"), ("OWN", "BOTSIDE"), ("ENEMY", "TOPSIDE"), ("ENEMY", "BOTSIDE")):
         hit = todo & (own == (half == "OWN")) & ((diagonal < 0) == (side == "TOPSIDE"))
         out[hit] = REGION_INDEX[f"JUNGLE_{half}_{side}"]

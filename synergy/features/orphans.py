@@ -1,11 +1,13 @@
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from ..config import Settings, get_settings
 
 WARD_COLUMNS = ["in_enemy_jungle", "in_own_jungle", "in_river", "warded_before_invade", "warded_near_next_gank"]
 OBJECTIVE_COLUMNS = ["o_present", "o_approaching", "o_committed", "o_rotated_in", "o_left_after", "o_fought", "o_died"]
 RESPONSE_COLUMNS = ["is_actor", "is_victim", "present", "nearby", "converged", "left_after", "held_ground", "latency"]
+OPENING_COLUMNS = ["first_invade_minute", "first_gank_minute"]
 JUNGLE_COLUMNS = ["first_invade_minute", "first_gank_minute", "jungle_cs_at_3", "jungle_cs_at_5", "crossed_sides"]
 
 ORPHAN_COLUMNS = (
@@ -18,6 +20,14 @@ ORPHAN_COLUMNS = (
 TABLE = "orphan_features.parquet"
 
 
+def _windowed(settings: Settings) -> pd.DataFrame:
+    path = settings.processed_dir / "participations.parquet"
+    seats = pd.read_parquet(path, columns=["match_id", "puuid"])
+    if "e_wards_pm" not in pq.read_schema(path).names:
+        return seats.iloc[0:0]
+    return seats[pd.read_parquet(path, columns=["e_wards_pm"])["e_wards_pm"].notna()]
+
+
 def _per_player(settings: Settings, name: str, columns: list[str], prefix: str) -> pd.DataFrame:
     path = settings.processed_dir / f"{name}.parquet"
     if not path.exists():
@@ -25,6 +35,8 @@ def _per_player(settings: Settings, name: str, columns: list[str], prefix: str) 
     frame = pd.read_parquet(path, columns=["match_id", "puuid", *columns])
     for column in columns:
         frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+        if column in OPENING_COLUMNS:
+            frame[column] = frame[column].fillna(float(settings.feature_minutes))
     grouped = frame.groupby(["match_id", "puuid"])[columns].mean()
     grouped.columns = [f"{prefix}{column}" for column in columns]
     return grouped.reset_index()
@@ -44,7 +56,8 @@ def build_orphan_features(settings: Settings | None = None) -> dict:
     placed = wards.groupby(["match_id", "puuid"]).size().rename("o_ward_rate")
     ward_rates = wards.groupby(["match_id", "puuid"])[WARD_COLUMNS].mean()
     ward_rates.columns = [f"o_ward_{column}" for column in WARD_COLUMNS]
-    ward_block = ward_rates.join(placed).reset_index()
+    ward_block = _windowed(settings).merge(ward_rates.join(placed).reset_index(), on=["match_id", "puuid"], how="outer")
+    ward_block["o_ward_rate"] = ward_block["o_ward_rate"].fillna(0.0)
 
     blocks = [
         seats,

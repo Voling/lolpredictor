@@ -10,7 +10,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ..config import Settings, get_settings
-from .cells import SINGLE, CellFit, SeatIndex, buffer, combine_shares, dense_counts, fit_cells, moment_kappa, readings, split_columns
+from .cells import SINGLE, CellFit, SeatIndex, buffer, combine_shares, dense_counts, exposure_kappas, fit_cells, readings, split_columns
 from .positions import KEY
 from .propensity import COVARIATES, KINDS, _gamma_prior
 
@@ -253,7 +253,7 @@ def fit_priority_from_buffer(settings: Settings) -> dict | None:
     counts = np.load(path, mmap_mode="r")
     if counts.shape[0] != len(index):
         raise RuntimeError(f"the priority counts buffer has {counts.shape[0]:,} seats but the corpus has {len(index):,}; rebuild the blocks first")
-    kappas = [moment_kappa(counts, index, step) for step in range(len(SITUATIONS))]
+    kappas = exposure_kappas(counts, index, TICK_UNIT)
     fit = fit_cells(counts, index, SITUATIONS, OUTCOMES, "prio", scale=settings.cell_prior_scale, unit=TICK_UNIT, kappa=kappas)
     save_cells(settings.model_dir / PRIORITY_FIT, fit, index.positions)
     return {"seats": len(index), "kappa": [round(float(k), 2) for k in fit.kappa]}

@@ -183,3 +183,33 @@ def test_gold_readings_cover_kill_and_plate_reactions_when_behind_and_when_ahead
     assert len(GOLD_COLUMNS) == 120 and set(GOLD_COLUMNS) <= set(REACTION_COLUMNS) and len(REACTION_COLUMNS) == 435
     assert {part[1] for part in parts} == {"behind", "ahead"} and {part[2] for part in parts} == {"kill", "plate"} and {part[0] for part in parts} == {"rspg"}
     assert GOLD_SPLIT["groups"] == {"behind": ["early_behind", "late_behind"], "ahead": ["early_ahead", "late_ahead"]}
+
+
+def test_a_player_who_starts_midway_and_closes_in_has_converged():
+    # given
+    match = build_match()
+    timeline = build_timeline(events=[
+        {"type": "CHAMPION_KILL", "timestamp": int(8.5 * 60000), "killerId": 6, "victimId": 7, "assistingParticipantIds": [], "position": {"x": 5000, "y": 10000}},
+    ])
+    for minute, frame in enumerate(timeline["info"]["frames"]):
+        frame["participantFrames"]["1"]["position"] = {"x": 5000, "y": 10000 if minute > 8 else 13500}
+        frame["participantFrames"]["2"]["position"] = {"x": 5000, "y": 13500}
+
+    # when
+    rows = {row["puuid"]: row for row in event_response_rows(match, timeline)}
+    counts = response_counts(pd.DataFrame([rows["p0"], rows["p1"]]))
+
+    # then
+    assert rows["p0"]["converged"] == 1.0 and rows["p1"]["converged"] == 0.0
+    assert set(zip(counts.situation, counts.outcome)) == {("kill_theirs_mid", "converged"), ("kill_theirs_mid", "absent")}
+
+
+def test_an_opening_in_the_eighth_minute_is_not_the_same_as_none_at_all():
+    # given
+    openings = pd.DataFrame({"match_id": ["m"] * 4, "puuid": list("abcd"), "first_gank_minute": [3.0, 8.0, 15.0, np.nan], "first_invade_minute": [np.nan] * 4, "crossed_sides": [False] * 4})
+
+    # when
+    counts = jungle_counts(openings)
+
+    # then
+    assert counts[counts.situation == "gank"].outcome.tolist() == ["by3", "by8", "late", "never"]

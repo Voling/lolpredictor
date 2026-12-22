@@ -1,8 +1,10 @@
 import math
 
+from ..config import get_settings
 from .regions import REGIONS, region_of
 from .timeline import ParsedTimeline
 
+SPAN = get_settings().feature_minutes
 GANK_RANGE = 2200.0
 GANK_FIRST_MINUTE = 2
 OPENING_MINUTES = 6
@@ -42,20 +44,21 @@ def jungle_openings(
     parsed = parsed or ParsedTimeline(match, timeline)
     if len(parsed.minutes) < 8:
         return []
-    span = min(len(parsed.minutes) - 1, OPENING_MINUTES)
+    limit = min(len(parsed.minutes) - 1, SPAN)
+    span = min(limit, OPENING_MINUTES)
     rows = []
     for team in (100, 200):
         pid = parsed.role_pid(team, "JUNGLE")
         if pid is None:
             continue
-        zones = _zones(parsed, pid, team, span)
+        zones = _zones(parsed, pid, team, limit)
         if len(zones) <= span:
             continue
         farm = (parsed.jungle_cs.get(pid) or [])[: span + 1]
         if not farm:
             continue
-        start = next((zone for zone in zones[1:] if zone in OWN_JUNGLE | ENEMY_JUNGLE), "UNKNOWN")
-        invade = _first([zone in ENEMY_JUNGLE for zone in zones], float(span))
+        start = next((zone for zone in zones[1 : span + 1] if zone in OWN_JUNGLE | ENEMY_JUNGLE), "UNKNOWN")
+        invade = _first([zone in ENEMY_JUNGLE for zone in zones], math.inf)
         enemies = [
             other
             for other in parsed.pid_to_puuid
@@ -78,7 +81,7 @@ def jungle_openings(
                     for other in enemies
                 )
             )
-        gank = _first(ganks, float(span))
+        gank = _first(ganks, math.inf)
         rows.append(
             {
                 "match_id": parsed.match_id,
@@ -94,8 +97,8 @@ def jungle_openings(
                 ),
                 "start_side": "topside" if start in TOPSIDE else "botside" if start in BOTSIDE else "unknown",
                 "opening": classify(farm, gank, invade, span),
-                "first_invade_minute": invade,
-                "first_gank_minute": gank,
+                "first_invade_minute": float(invade) if math.isfinite(invade) else math.nan,
+                "first_gank_minute": float(gank) if math.isfinite(gank) else math.nan,
                 "jungle_cs_at_3": farm[min(3, len(farm) - 1)],
                 "jungle_cs_at_5": farm[min(5, len(farm) - 1)],
                 "crossed_sides": bool(

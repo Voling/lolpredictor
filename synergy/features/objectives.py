@@ -145,7 +145,9 @@ def objective_rows(
                 else arrival
             )
             involved = any(pid in parsed.involved(kill) and _distance(_point(kill, (0.0, 0.0)), pit) < APPROACH for kill in nearby)
-            died = any(int(kill.get("victimId", 0)) == pid for kill in nearby)
+            died = any(int(kill.get("victimId", 0)) == pid and _distance(_point(kill, (0.0, 0.0)), pit) < APPROACH for kill in nearby)
+            if not died and any(low < start < high for low, high in parsed.deaths.get(pid, ())):
+                continue
             side = "none" if event["killer_team"] is None else ("ours" if team == event["killer_team"] else "theirs")
             rows.append(
                 {

@@ -5,6 +5,7 @@ import pandas as pd
 
 from synergy.features.cells import SeatIndex
 from synergy.features.posterior import DEFAULT_TABLE, bridge_at, progress_moments
+from synergy.features.regions import MIDLINE
 from synergy.features.priority import (
     OUTCOMES,
     PRIORITY_COLUMNS,
@@ -68,7 +69,7 @@ def test_progress_moments_follow_the_mixture_and_flag_the_unknown():
     _, _, empty = progress_moments(bridge_at(np.zeros((0, 3)), np.array([0.5]), DEFAULT_TABLE))
 
     # then
-    assert np.allclose(mean, [0.4, 0.8, 1.2])
+    assert np.allclose(mean, np.array([6000.0, 12000.0, 18000.0]) / MIDLINE)
     assert var[0] == 0.0 and var[2] == 0.0 and var[1] > 0.0
     assert known.all() and not empty.any()
 
@@ -167,3 +168,52 @@ def test_shard_counts_land_on_their_seats_in_the_disk_buffer_and_seats_without_c
     assert (counts[index.rows(["m2"], ["q3"])[0]] == 2.0).all()
     assert counts[index.rows(["m3"], ["r0"])[0]].sum() == 0.0
     assert np.asarray(counts).sum() == first.sum() + second.sum()
+
+
+def test_the_farm_behind_a_moment_is_the_farm_of_the_minute_it_falls_in():
+    # given
+    from synergy.deep.stream import SEATS, SPAN, minute_farm
+    from synergy.features.priority import TICKS, _seat_pass
+
+    cs = np.zeros((SEATS, SPAN))
+    cs[0, 6:] = 9.0
+    points = [np.array([[float(minute), 2000.0, 12500.0, 0.0] for minute in range(SPAN)])] * SEATS
+    roles = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"] * 2
+    sigma = {role: DEFAULT_TABLE for role in roles}
+
+    # when
+    farmed = {
+        filtered: _seat_pass(points, [[]] * SEATS, {"cs": cs}, [1] * 5 + [0] * 5, roles, sigma, filtered)["farmed"][0]
+        for filtered in (False, True)
+    }
+
+    # then
+    minute = TICKS.astype(int)
+    assert set(minute[farmed[False] == 9.0]) == {5} and set(minute[farmed[True] == 9.0]) == {6}
+    assert minute_farm(np.array([0.0, 5.0, 12.0, 14.0]), np.array([-1, 0, 1, 2, 3])).tolist() == [0.0, 5.0, 7.0, 2.0, 2.0]
+
+
+def test_lane_state_shrinkage_is_saved_in_the_units_its_counts_are_in(corpus_settings, tables, tmp_path):
+    # given
+    import shutil
+    from dataclasses import replace
+
+    from synergy.features.cells import exposure_kappas
+    from synergy.features.fits import PRIORITY_FIT, fit_priority_from_buffer, load_cells
+    from synergy.features.priority import COUNTS, TICK_UNIT, build_priority
+
+    settings = replace(corpus_settings, data_dir=tmp_path)
+    settings.ensure_dirs()
+    shutil.copy2(corpus_settings.processed_dir / "participations.parquet", settings.processed_dir)
+
+    # when
+    build_priority(settings)
+    built = load_cells(settings.model_dir / PRIORITY_FIT)["kappa"]
+    fit_priority_from_buffer(settings)
+    again = load_cells(settings.model_dir / PRIORITY_FIT)["kappa"]
+
+    # then
+    seats = pd.read_parquet(settings.processed_dir / "participations.parquet", columns=["match_id", "puuid", "position"])
+    counts = np.load(settings.processed_dir / "buffers" / COUNTS)
+    expected = exposure_kappas(counts, SeatIndex(seats), TICK_UNIT)
+    assert np.allclose(built, expected) and np.allclose(again, expected) and expected[0] > expected[1]

@@ -6,7 +6,7 @@ from scipy.stats import norm, rice
 
 from ..config import Settings, get_settings
 from .anchors import FOUNTAIN, FRAME_SECONDS, PLACE_EVENTS, SHOP_EVENTS, plausible, respawn_delay
-from .regions import MAP_SPAN, REGION_INDEX, REGIONS, regions_of
+from .regions import MAP_SPAN, MIDLINE, REGION_INDEX, REGIONS, regions_of
 from .wave import DEFENSIVE_PROGRESS, LANE_PREFIX, PUSH_PROGRESS, WAVE_CS
 
 GRID = 48
@@ -181,12 +181,12 @@ def radius_mass(mix: dict, spots: np.ndarray, radius: float) -> np.ndarray:
 
 def progress_moments(mix: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     w = mix["w"]
-    u0 = (mix["p0"][:, 0] + mix["p0"][:, 1]) / MAP_SPAN
-    u1 = (mix["p1"][:, 0] + mix["p1"][:, 1]) / MAP_SPAN
+    u0 = (mix["p0"][:, 0] + mix["p0"][:, 1]) / MIDLINE
+    u1 = (mix["p1"][:, 0] + mix["p1"][:, 1]) / MIDLINE
     left_known = (w < 1.0) & np.isfinite(mix["s0"])
     right_known = (w > 0.0) & np.isfinite(mix["s1"])
-    v0 = np.where(left_known, 2.0 * np.where(left_known, mix["s0"], 0.0) ** 2 / MAP_SPAN**2, 0.0)
-    v1 = np.where(right_known, 2.0 * np.where(right_known, mix["s1"], 0.0) ** 2 / MAP_SPAN**2, 0.0)
+    v0 = np.where(left_known, 2.0 * np.where(left_known, mix["s0"], 0.0) ** 2 / MIDLINE**2, 0.0)
+    v1 = np.where(right_known, 2.0 * np.where(right_known, mix["s1"], 0.0) ** 2 / MIDLINE**2, 0.0)
     mean = (1.0 - w) * u0 + w * u1
     second = (1.0 - w) * (v0 + u0**2) + w * (v1 + u1**2)
     known = left_known | right_known
@@ -194,10 +194,10 @@ def progress_moments(mix: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _progress_tail(mean: np.ndarray, spread: np.ndarray, team: int, threshold: float, above: bool) -> np.ndarray:
-    progress = (mean[:, 0] + mean[:, 1]) / MAP_SPAN
+    progress = (mean[:, 0] + mean[:, 1]) / MIDLINE
     if team == 200:
         progress = 2.0 - progress
-    scale = spread * math.sqrt(2.0) / MAP_SPAN
+    scale = spread * math.sqrt(2.0) / MIDLINE
     finite = np.isfinite(scale)
     out = np.zeros(len(mean))
     with np.errstate(divide="ignore", invalid="ignore"):

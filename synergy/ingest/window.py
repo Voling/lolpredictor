@@ -2,7 +2,7 @@ import logging
 import os
 
 from ..config import Settings, get_settings
-from .store import Store
+from .store import UNREADABLE, Store
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +14,7 @@ def truncate_timeline(timeline: dict, minutes: int = WINDOW_MINUTES) -> dict:
     info = timeline.get("info", {})
     frames = []
     for frame in info.get("frames") or []:
-        if int(frame.get("timestamp", 0)) > limit:
+        if len(frames) > minutes or round(int(frame.get("timestamp", 0)) / 60000) > minutes:
             continue
         frames.append(
             {
@@ -38,6 +38,17 @@ def truncate_timeline(timeline: dict, minutes: int = WINDOW_MINUTES) -> dict:
     }
 
 
+def read_window(store: Store, match_id: str) -> dict | None:
+    try:
+        if store.has_window(match_id):
+            return store.load_window(match_id)
+        if store.has_timeline(match_id):
+            return truncate_timeline(store.load_timeline(match_id))
+    except UNREADABLE as exc:
+        logger.warning("skipped %s: %s", match_id, exc)
+    return None
+
+
 def _window_chunk(settings: Settings, match_ids: list[str], minutes: int) -> tuple[int, int]:
     written = skipped = 0
     with Store(settings) as store:
@@ -47,7 +58,7 @@ def _window_chunk(settings: Settings, match_ids: list[str], minutes: int) -> tup
                 continue
             try:
                 truncated = truncate_timeline(store.load_timeline(match_id), minutes)
-            except (FileNotFoundError, KeyError) as exc:
+            except UNREADABLE as exc:
                 logger.warning("skipped %s: %s", match_id, exc)
                 skipped += 1
                 continue

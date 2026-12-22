@@ -8,7 +8,7 @@ from ..features.regions import MAP_SPAN, REGIONS, region_of
 from ..features.timeline import VISION_WARDS, ParsedTimeline
 from ..features.build import qualifying_matches
 from ..ingest.store import Store
-from ..ingest.window import truncate_timeline
+from ..ingest.window import read_window
 
 logger = logging.getLogger(__name__)
 
@@ -197,14 +197,6 @@ def encode_match(match: dict, timeline: dict, minutes: int = MAX_MINUTES) -> lis
     return rows
 
 
-def _window(store: Store, match_id: str) -> dict | None:
-    if store.has_window(match_id):
-        return store.load_window(match_id)
-    if store.has_timeline(match_id):
-        return truncate_timeline(store.load_timeline(match_id))
-    return None
-
-
 def build_sequences(settings: Settings | None = None) -> dict:
     settings = settings or get_settings()
     rows: list[dict] = []
@@ -213,7 +205,7 @@ def build_sequences(settings: Settings | None = None) -> dict:
         for match_id in store.match_ids():
             if allowed is not None and match_id not in allowed:
                 continue
-            window = _window(store, match_id)
+            window = read_window(store, match_id)
             if window is None:
                 continue
             try:

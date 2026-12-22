@@ -205,11 +205,101 @@ def test_position_at_snaps_to_the_nearest_frame_not_a_midpoint():
 
 def test_wave_state_ignores_jungle_camps_and_dead_minutes():
     from synergy.features.timeline import ParsedTimeline
-    from synergy.features.wave import OFF_LANE, wave_states
+    from synergy.features.wave import NEUTRAL, OFF_LANE, PUSH, wave_states
 
-    parsed = ParsedTimeline(build_match(), build_timeline())
-    for pid in parsed.pid_to_puuid:
-        states = wave_states(parsed, pid, 15)
-        for minute, state in enumerate(states):
-            if not parsed.alive_at(pid, float(minute)):
-                assert state == OFF_LANE
+    events = [{"type": "CHAMPION_KILL", "timestamp": 6 * 60000 - 1000, "killerId": 8, "victimId": 3, "assistingParticipantIds": [], "position": {"x": 7500, "y": 7500}}]
+    timeline = build_timeline(events=events)
+    for minute, frame in enumerate(timeline["info"]["frames"]):
+        frame["participantFrames"]["4"].update(position={"x": 13300, "y": 4000}, minionsKilled=0, jungleMinionsKilled=6 * minute)
+        frame["participantFrames"]["3"].update(position={"x": 8500, "y": 8500})
+    parsed = ParsedTimeline(build_match(), timeline)
+
+    states = {pid: wave_states(parsed, pid, 15) for pid in (3, 4)}
+    dead = [minute for minute in range(16) if not parsed.alive_at(3, float(minute))]
+
+    assert dead and all(states[3][minute] == OFF_LANE for minute in dead)
+    assert PUSH in states[3] and set(states[4]) == {NEUTRAL}
+
+
+def test_the_last_minute_survives_a_frame_stamped_just_past_it():
+    # given
+    timeline = build_timeline(25)
+    for minute, frame in enumerate(timeline["info"]["frames"]):
+        frame["timestamp"] = minute * 60000 + minute * 40
+    late = {"type": "WARD_PLACED", "timestamp": 15 * 60000 + 300, "creatorId": 1, "wardType": "SIGHT_WARD"}
+    timeline["info"]["frames"][15]["events"].append(late)
+
+    # when
+    frames = truncate_timeline(timeline, minutes=15)["info"]["frames"]
+
+    # then
+    assert len(frames) == 16 and frames[-1]["timestamp"] == 900600
+    assert not any(frame["events"] for frame in frames)
+
+
+def test_a_game_that_ends_just_past_the_window_keeps_sixteen_frames():
+    # given
+    timeline = build_timeline(17)
+    timeline["info"]["frames"][16]["timestamp"] = 15 * 60000 + 20000
+
+    # when
+    frames = truncate_timeline(timeline, minutes=15)["info"]["frames"]
+
+    # then
+    assert [frame["timestamp"] // 60000 for frame in frames] == list(range(16))
+
+
+def test_both_teams_measure_lane_progress_from_the_same_middle():
+    from synergy.features.propensity import TURRETS
+    from synergy.features.wave import lane_progress
+
+    # given
+    pairs = [(3, 3), (2, 2), (0, 4), (4, 0)]
+
+    # when
+    gaps = [abs(lane_progress(*TURRETS[100][blue], 100) - lane_progress(*TURRETS[200][red], 200)) for blue, red in pairs]
+
+    # then
+    assert max(gaps) < 0.01
+
+
+def test_a_tower_a_minion_wave_took_is_credited_to_the_team_that_did_not_own_it():
+    # given
+    from synergy.features.advantage import state_rows
+    from synergy.features.events import event_response_rows
+
+    spot = {"x": 8955, "y": 8510}
+    events = [
+        {"type": "BUILDING_KILL", "timestamp": 9 * 60000, "killerId": 0, "teamId": 200, "position": spot},
+        {"type": "TURRET_PLATE_DESTROYED", "timestamp": 8 * 60000, "killerId": 0, "teamId": 200, "position": spot},
+        {"type": "ELITE_MONSTER_KILL", "timestamp": 7 * 60000, "killerId": 0, "killerTeamId": 200, "monsterType": "DRAGON", "position": spot},
+        {"type": "CHAMPION_KILL", "timestamp": 6 * 60000, "killerId": 0, "victimId": 6, "position": spot},
+    ]
+    match, timeline = build_match(), build_timeline(events=events)
+
+    # when
+    blue = [row for row in state_rows(match, timeline) if row["team_id"] == 100][10]
+    ours = {(row["trigger"], row["team_id"]): row["ours"] for row in event_response_rows(match, timeline)}
+
+    # then
+    assert blue["turret_diff"] == 1.0 and blue["plate_diff"] == 1.0 and blue["dragon_diff"] == -1.0 and blue["kill_diff"] == 0.0
+    assert all(ours[kind, 100] == 1 and ours[kind, 200] == 0 for kind in ("building", "plate", "kill"))
+    assert ours["objective", 100] == 0 and ours["objective", 200] == 1
+
+
+def test_the_first_gank_and_invade_are_found_after_the_opening_and_missing_when_they_never_happen():
+    # given
+    from synergy.features.jungle import jungle_openings
+    from tests.test_propensity import timeline_with_tracks
+
+    own, lane = [BLUE_JUNGLE] * 8, (1500, 6000)
+    tracks = {2: [*own, lane, BLUE_JUNGLE, BLUE_JUNGLE, RED_JUNGLE], 6: [lane], 7: [RED_JUNGLE]}
+
+    # when
+    rows = {row["puuid"]: row for row in jungle_openings(build_match(), timeline_with_tracks(tracks))}
+
+    # then
+    assert rows["p1"]["first_gank_minute"] == 8.0 and rows["p1"]["first_invade_minute"] == 11.0
+    assert rows["p1"]["opening"] == "full_clear"
+    assert rows["p6"]["first_gank_minute"] != rows["p6"]["first_gank_minute"]
+    assert rows["p6"]["first_invade_minute"] != rows["p6"]["first_invade_minute"]

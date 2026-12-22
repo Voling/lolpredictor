@@ -23,20 +23,17 @@ def test_a_short_game_produces_nothing():
 
 
 def test_one_shop_trip_counts_once_however_many_items_are_bought():
-    from synergy.features.excursion import VISIT_GAP
-
-    assert VISIT_GAP > 0
-    rows = {row["puuid"]: row for row in excursion_rows(build_match(), build_timeline())}
-    for row in rows.values():
-        assert row["x_base_visits"] <= row["x_anchors_pm"] * 15
+    bought = [(1, 5.0), (1, 5.1), (1, 5.4), (1, 9.5), (2, 5.2)]
+    events = [{"type": "ITEM_PURCHASED", "timestamp": int(minute * 60000), "participantId": pid, "itemId": 1055} for pid, minute in bought]
+    rows = {row["puuid"]: row for row in excursion_rows(build_match(), build_timeline(events=events))}
+    assert [rows[puuid]["x_base_visits"] for puuid in ("p0", "p1", "p2")] == [2.0, 1.0, 0.0]
 
 
 def test_a_players_own_death_still_counts_as_a_position_they_occupied():
     from synergy.features.timeline import ParsedTimeline
 
-    match, timeline = build_match(), build_timeline()
-    parsed = ParsedTimeline(match, timeline)
-    for pid, windows in parsed.deaths.items():
-        for start, _ in windows:
-            assert not parsed.alive_at(pid, start)
-            assert any(abs(a[0] - start) < 1e-9 for a in parsed.anchors.get(pid, ()))
+    kill = {"type": "CHAMPION_KILL", "timestamp": 390000, "killerId": 6, "victimId": 1, "assistingParticipantIds": [], "position": {"x": 1500, "y": 13000}}
+    parsed = ParsedTimeline(build_match(), build_timeline(events=[kill]))
+    assert [start for start, _ in parsed.deaths[1]] == [6.5]
+    assert not parsed.alive_at(1, 6.5)
+    assert (6.5, 1500.0, 13000.0) in [anchor[:3] for anchor in parsed.anchors[1]]

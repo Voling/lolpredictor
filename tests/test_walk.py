@@ -1,7 +1,14 @@
-import numpy as np
-import torch
+import json
 
-from synergy.deep.walk import MatchWalk, batches
+import numpy as np
+import pandas as pd
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from synergy.config import Settings
+from synergy.deep import walk_train
+from synergy.deep.walk import WALK_FILE, MatchWalk, batches, load_walk
 
 
 def _batch(rows: int = 2, span: int = 8):
@@ -59,3 +66,63 @@ def test_leftover_posterior_mass_falls_on_the_unknown_region():
 
     # then
     assert torch.allclose(where[0, 0], model.seat_region.weight[0])
+
+
+def test_shuffled_batches_follow_the_generator_they_are_given():
+    # given
+    data = _batch(rows=2)
+    data = {key: np.concatenate([value] * 10) for key, value in data.items()}
+    data["win"] = np.arange(20)
+
+    # when
+    first, second = (
+        [target.tolist() for *_, target in batches(data, np.arange(20), 5, "cpu", rng=np.random.default_rng(1))] for _ in range(2)
+    )
+
+    # then
+    assert first == second and sorted(sum(first, [])) == list(range(20)) and sum(first, []) != list(range(20))
+
+
+def test_a_walk_saved_as_bare_weights_still_loads_and_is_read_without_the_gold_lead(tmp_path):
+    # given
+    model = MatchWalk(kinds=21, regions=19, champions=5, span=8, dim=16, heads=2, layers=1)
+    torch.save(model.state_dict(), tmp_path / WALK_FILE)
+
+    # when
+    saved = load_walk(tmp_path / WALK_FILE)
+
+    # then
+    model.load_state_dict(saved["state_dict"])
+    assert saved["use_lead"] is False and saved["train_match_ids"] is None
+
+
+def test_the_walk_picks_its_epoch_on_validation_matches_and_scores_the_held_out_ones_once(tmp_path, monkeypatch):
+    # given
+    settings = Settings(data_dir=tmp_path, target_minute=20)
+    settings.ensure_dirs()
+    count = 50
+    data = _batch(rows=count)
+    data["win"] = np.zeros(count, np.int8)
+    names = np.array([f"m{index}" for index in range(count)])
+    np.savez(
+        settings.processed_dir / "stream.npz", match_id=names, kinds=np.arange(21), regions=np.arange(19), champions=np.arange(5), **data
+    )
+    gold = pd.Series(np.random.default_rng(0).normal(size=count), index=names)
+    monkeypatch.setattr(walk_train, "team_advantage", lambda settings: gold)
+    monkeypatch.setattr(walk_train, "MatchWalk", lambda **sizes: MatchWalk(**sizes, dim=16, heads=2, layers=1))
+    looked = []
+    predict = walk_train._predict
+    monkeypatch.setattr(walk_train, "_predict", lambda model, data, index, *rest: looked.append(set(index)) or predict(model, data, index, *rest))
+
+    # when
+    report = walk_train.train_walk(settings, epochs=2, batch=16)
+    saved = load_walk(settings.model_dir / WALK_FILE)
+
+    # then
+    trained = {int(name[1:]) for name in saved["train_match_ids"]}
+    held_out = set(range(count)) - trained
+    assert len(held_out) == report["held_out"] == 10 and report["train"] + report["validation"] == 40
+    assert all(seen <= trained and len(seen) == report["validation"] for seen in looked[:2])
+    assert all(seen == held_out for seen in looked[2:])
+    assert saved["use_lead"] is False
+    assert "at 20" in json.loads((settings.model_dir / "walk_report.json").read_text(encoding="utf-8"))["target"]

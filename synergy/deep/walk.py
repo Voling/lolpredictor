@@ -1,8 +1,12 @@
+from pathlib import Path
+
 import numpy as np
 import torch
 from torch import nn
 
 from .stream import MAX_EVENTS, SEATS
+
+WALK_FILE = "match_walk.pt"
 
 
 class MatchWalk(nn.Module):
@@ -98,10 +102,18 @@ class MatchWalk(nn.Module):
         return torch.einsum("bst,btd->bsd", weight, encoded)
 
 
+def load_walk(path: Path, device: str = "cpu") -> dict:
+    saved = torch.load(path, map_location=device)
+    if "state_dict" in saved:
+        return saved
+    return {"state_dict": saved, "use_lead": False, "train_match_ids": None}
+
+
 def batches(
-    data: dict, index: np.ndarray, size: int, device: str, shuffle: bool = True, target: str = "win"
+    data: dict, index: np.ndarray, size: int, device: str, shuffle: bool = True, target: str = "win",
+    rng: np.random.Generator | None = None,
 ):
-    order = np.random.permutation(index) if shuffle else index
+    order = (rng or np.random).permutation(index) if shuffle else index
     for start in range(0, len(order), size):
         rows = order[start : start + size]
         yield (
