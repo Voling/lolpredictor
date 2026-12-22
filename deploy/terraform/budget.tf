@@ -63,12 +63,15 @@ resource "aws_budgets_budget" "backend" {
     values = local.backend_services
   }
 
-  notification {
-    comparison_operator       = "GREATER_THAN"
-    threshold                 = 100
-    threshold_type            = "PERCENTAGE"
-    notification_type         = "ACTUAL"
-    subscriber_sns_topic_arns = [aws_sns_topic.killswitch.arn]
+  dynamic "notification" {
+    for_each = [100, 150, 200]
+    content {
+      comparison_operator       = "GREATER_THAN"
+      threshold                 = notification.value
+      threshold_type            = "PERCENTAGE"
+      notification_type         = "ACTUAL"
+      subscriber_sns_topic_arns = [aws_sns_topic.killswitch.arn]
+    }
   }
 
   dynamic "notification" {

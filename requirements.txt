@@ -1,19 +1,8 @@
-httpx==0.28.1
-numpy==2.2.5
-pandas==2.2.3
-pyarrow==23.0.1
-scikit-learn==1.6.1
+-r requirements-serve.txt
+uvicorn[standard]==0.52.4
+celery[redis]==5.6.3
+scipy==1.18.1
 lightgbm==4.7.0
 jax==0.11.1
 numpyro==0.21.0
-python-dotenv==1.2.2
 pytest==8.3.5
-fastapi
-pydantic
-uvicorn[standard]
-redis
-celery[redis]==5.6.3
-boto3
-PyJWT[crypto]
-scipy
-psycopg[binary]

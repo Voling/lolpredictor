@@ -77,6 +77,62 @@ def test_settings_cross_the_queue_as_json_without_the_riot_key(tmp_path):
     assert back.data_dir == tmp_path.resolve() and back.feature_minutes == 20 and back.database_url == settings.database_url
 
 
+class _Group:
+    def __init__(self):
+        self.revoked, self.results = 0, []
+
+    def ready(self):
+        return False
+
+    def revoke(self):
+        self.revoked += 1
+
+
+@pytest.mark.parametrize("stopped", [KeyboardInterrupt, TimeoutError])
+def test_jobs_are_taken_back_when_the_wait_for_them_ends_early(monkeypatch, stopped):
+    # given
+    monkeypatch.setitem(queue.app.conf, "task_always_eager", False)
+    sent = _Group()
+
+    def pause(seconds):
+        raise stopped()
+
+    monkeypatch.setattr(queue.time, "sleep", pause)
+
+    # when
+    with pytest.raises(stopped):
+        queue.collect(sent)
+
+    # then
+    assert sent.revoked == 1
+    assert queue.app.conf.broker_transport_options["visibility_timeout"] < queue.WAIT_SECONDS
+
+
+def test_new_jobs_wait_for_the_ones_an_earlier_run_left_on_the_workers(monkeypatch, tmp_path):
+    # given
+    monkeypatch.setitem(queue.app.conf, "task_always_eager", False)
+    left = [{"name": queue.TASK, "args": ["features", {}, []]}]
+
+    class _Inspect:
+        def active(self):
+            return {"worker": left}
+
+        def reserved(self):
+            return None
+
+    monkeypatch.setattr(queue.app.control, "ping", lambda timeout: [{"worker": {"ok": "pong"}}])
+    monkeypatch.setattr(queue.app.control, "inspect", lambda timeout: _Inspect())
+
+    # when
+    with pytest.raises(queue.WorkersMissing) as busy:
+        queue.fan_out("features", Settings(data_dir=tmp_path), [([], 0)])
+    left.clear()
+    queue.require_workers()
+
+    # then
+    assert "features" in str(busy.value)
+
+
 def test_a_job_outside_the_allowlist_is_refused():
     # given
     settings = Settings()

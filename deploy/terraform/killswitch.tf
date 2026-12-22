@@ -109,7 +109,7 @@ resource "aws_lambda_function" "killswitch" {
   source_code_hash = data.archive_file.killswitch.output_base64sha256
   architectures    = ["arm64"]
   memory_size      = 128
-  timeout          = 60
+  timeout          = 120
   depends_on       = [aws_iam_role_policy.killswitch, aws_cloudwatch_log_group.killswitch]
 
   environment {

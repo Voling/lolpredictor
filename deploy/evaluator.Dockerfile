@@ -9,8 +9,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /var/task
 
-COPY requirements-evaluate.txt ./
-RUN pip install --no-cache-dir -r requirements-evaluate.txt && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+COPY requirements-evaluate.txt requirements-torch.txt ./
+RUN pip install --no-cache-dir -r requirements-evaluate.txt && pip install --no-cache-dir -r requirements-torch.txt
 
 COPY synergy ./synergy
 

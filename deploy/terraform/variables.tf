@@ -20,10 +20,21 @@ variable "region" {
   default = "us-west-2"
 }
 
+variable "bootstrap" {
+  type        = bool
+  default     = false
+  description = "Allow an empty image_uri, only for deploy.sh while it creates the image repository"
+}
+
 variable "image_uri" {
   type        = string
   default     = ""
-  description = "API image in the ECR repository by digest; empty only while the repository is first created"
+  description = "API image in the ECR repository by digest. Functions that already exist keep the image CI gave them"
+
+  validation {
+    condition     = var.bootstrap || can(regex("@sha256:[0-9a-f]{64}$", var.image_uri))
+    error_message = "Pass -var image_uri=REPOSITORY@sha256:DIGEST with any image in the API repository, or run deploy/deploy.sh. Without one this plan would destroy the live site."
+  }
 }
 
 variable "memory_mb" {
@@ -97,7 +108,7 @@ variable "monthly_budget" {
 variable "killswitch_budget" {
   type        = number
   default     = 30
-  description = "Backend cost in USD for the month at which the killswitch pauses the backend"
+  description = "Backend cost in USD for the month at which the killswitch pauses the backend, and again at 150 and 200 percent of it"
 }
 
 variable "signup_rate_limit" {
@@ -139,7 +150,31 @@ variable "evaluated_cap_gb" {
 variable "daily_evaluations" {
   type        = number
   default     = 20
-  description = "New players pulled from Riot each UTC day across everyone"
+  description = "New players pulled from Riot each UTC day across every account; signed out visitors have anonymous_evaluations"
+}
+
+variable "anonymous_evaluations" {
+  type        = number
+  default     = 150
+  description = "New players pulled from Riot each UTC day across every signed out visitor"
+}
+
+variable "visitor_evaluations" {
+  type        = number
+  default     = 3
+  description = "New players one signed out visitor may ask for each UTC day"
+}
+
+variable "anonymous_duos" {
+  type        = number
+  default     = 3000
+  description = "Duos scored each UTC day across every signed out visitor"
+}
+
+variable "visitor_duos" {
+  type        = number
+  default     = 20
+  description = "Duos one signed out visitor may score each UTC day"
 }
 
 variable "user_evaluations" {

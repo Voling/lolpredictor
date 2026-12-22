@@ -1,3 +1,4 @@
+import filecmp
 import json
 import os
 import shutil
@@ -8,11 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings, get_settings
-from .evaluate import BUNDLE, write_bundle
+from .evaluate import BUNDLE, missing_fits, write_bundle
 from .ml.serving import VECTORS_FILE, write_vectors
 
 ROOT = Path(__file__).resolve().parent.parent
-STEPS = ("window", "features", "stream", "profiles", "blocks", "evaluation", "mirrored", "scores", "duos")
+STEPS = ("window", "features", "stream", "profiles", "blocks", "exposure", "evaluation", "train", "mirrored", "scores", "duos")
 WORKER_STEPS = ("window", "features", "blocks")
 COMMANDS = {
     "window": ("window", "--workers", "4"),
@@ -20,7 +21,9 @@ COMMANDS = {
     "stream": ("stream",),
     "profiles": ("profiles",),
     "blocks": ("blocks",),
+    "exposure": ("exposure",),
     "evaluation": ("evaluation",),
+    "train": ("train",),
     "mirrored": ("mirrored",),
     "scores": ("interaction", "--skip-fit"),
     "duos": ("duos",),
@@ -51,8 +54,20 @@ SERVED_PROCESSED = (
     "exposure.parquet",
     "player_champions.parquet",
 )
+NETWORK_REPORT = "pairnet_report.json"
+TELLING = (("models", "interaction_matrix.npz"), ("models", "seat_weights.npz"), ("processed", "player_styles.parquet"), ("processed", "hinge.parquet"))
 KEEP_RUNS = 5
 MANIFEST = "manifest.json"
+BUILD = "build.json"
+SERVABLE = ("built", "served")
+
+
+class NotServable(ValueError):
+    pass
+
+
+class MixedCorpus(ValueError):
+    pass
 
 
 def _now() -> str:
@@ -116,8 +131,8 @@ def read_manifest(run_dir: Path) -> dict | None:
         return None
 
 
-def _new_run(settings: Settings, prefix: str, counts) -> tuple[str, dict]:
-    stamp = f"{prefix}{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+def _new_run(settings: Settings, suffix: str, counts) -> tuple[str, dict]:
+    stamp = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}{suffix}"
     run_id, tries = stamp, 1
     while (settings.runs_dir / run_id).exists():
         tries += 1
@@ -138,8 +153,9 @@ def run_pipeline(
 ) -> dict:
     settings = settings or get_settings()
     steps = plan(start, stop, network)
+    complete = stop is None or STEPS[-1] in steps
     if runner is not None:
-        return _run(settings, steps, promote_after, runner, counts)
+        return _run(settings, steps, complete, promote_after, runner, counts)
     if set(steps) & set(WORKER_STEPS):
         from .queue import require_workers
 
@@ -147,13 +163,28 @@ def run_pipeline(
     from .ingest.lock import corpus_lock
 
     with corpus_lock(settings, "a pipeline run"):
-        return _run(settings, steps, promote_after, runner, counts)
+        refuse_mixed_corpus(settings)
+        return _run(settings, steps, complete, promote_after, runner, counts)
 
 
-def _run(settings: Settings, steps: list[str], promote_after: bool, runner, counts) -> dict:
+def refuse_mixed_corpus(settings: Settings) -> None:
+    from .ingest.store import EVERYTHING, Store, parse_batches
+    from .ingest.synthetic import SYNTHETIC
+
+    if EVERYTHING not in parse_batches(settings.corpus_batches):
+        return
+    with Store(settings) as store, store.conn.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) FILTER (WHERE source = %s) AS made_up, COUNT(*) AS matches FROM matches", (SYNTHETIC,))
+        found = cursor.fetchone()
+    if 0 < found["made_up"] < found["matches"]:
+        raise MixedCorpus(f"The corpus has {found['made_up']:,} made up games among the real ones. Use --batches crawl to leave them out.")
+
+
+def _run(settings: Settings, steps: list[str], complete: bool, promote_after: bool, runner, counts) -> dict:
     run_id, manifest = _new_run(settings, "", counts)
     run_dir = settings.runs_dir / run_id
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
+    mark_build(settings, run_id)
     print(f"run {run_id}: {' -> '.join(steps)}", flush=True)
     for step in steps:
         entry = {"name": step, "command": " ".join(COMMANDS[step]), "started": _now()}
@@ -162,14 +193,46 @@ def _run(settings: Settings, steps: list[str], promote_after: bool, runner, coun
         entry.update({"seconds": round(time.time() - clock), "exit": code})
         manifest["steps"].append(entry)
         write_manifest(run_dir, manifest)
-        print(f"  {step:9} exit {code} in {entry['seconds']:,}s", flush=True)
+        print(f"  {step:10} exit {code} in {entry['seconds']:,}s", flush=True)
         if code != 0:
-            manifest.update({"status": "failed", "finished": _now()})
-            write_manifest(run_dir, manifest)
-            return manifest
-    manifest.update({"status": "built", "finished": _now()})
+            return _finish(run_dir, manifest, "failed")
+    if not complete:
+        return _finish(run_dir, manifest, "partial")
+    try:
+        stage(settings, run_dir, manifest)
+    except (NotServable, OSError) as problem:
+        manifest["error"] = str(problem)
+        return _finish(run_dir, manifest, "failed")
+    _finish(run_dir, manifest, "built")
+    return _serve(settings, run_id, manifest) if promote_after else manifest
+
+
+def _finish(run_dir: Path, manifest: dict, status: str) -> dict:
+    manifest.update({"status": status, "finished": _now()})
     write_manifest(run_dir, manifest)
-    return promote(settings, run_id, counts=counts) if promote_after else manifest
+    return manifest
+
+
+def mark_build(settings: Settings, run_id: str) -> None:
+    settings.model_dir.mkdir(parents=True, exist_ok=True)
+    (settings.model_dir / BUILD).write_text(json.dumps({"run": run_id}), encoding="utf-8")
+
+
+def holds_served_build(settings: Settings) -> bool:
+    run = settings.served_run()
+    marked = read_manifest_like(settings.model_dir / BUILD)
+    if marked and marked.get("run") != run:
+        return False
+    for kind, name in TELLING:
+        working = {"models": settings.model_dir, "processed": settings.processed_dir}[kind] / name
+        served = settings.runs_dir / str(run) / "serve" / kind / name
+        if served.exists() and not (working.exists() and filecmp.cmp(working, served, shallow=False)):
+            return False
+    return True
+
+
+def other_build(settings: Settings) -> str:
+    return f"The working files are from another build than the served run {settings.served_run()}, so that run was left as it is."
 
 
 def metrics(models: Path) -> dict:
@@ -196,42 +259,105 @@ def read_manifest_like(path: Path) -> dict | None:
         return None
 
 
+def missing_files(settings: Settings) -> list[str]:
+    wanted = [settings.model_dir / name for name in SERVED_MODELS if name != NETWORK_REPORT]
+    wanted += [settings.processed_dir / name for name in SERVED_PROCESSED]
+    lost = [f"{path.parent.name}/{path.name}" for path in wanted if not path.exists()]
+    return lost + [f"{BUNDLE}: {name}" for name in missing_fits(settings)]
+
+
+def require_files(settings: Settings) -> None:
+    missing = missing_files(settings)
+    if missing:
+        raise NotServable(f"The working files lack {', '.join(missing)}, so nothing was served.")
+
+
+def _outdated(settings: Settings, name: str) -> bool:
+    report, matrix = settings.model_dir / name, settings.model_dir / "interaction_matrix.npz"
+    return name == NETWORK_REPORT and (not report.exists() or report.stat().st_mtime < matrix.stat().st_mtime)
+
+
+def stage(settings: Settings, run_dir: Path, manifest: dict) -> None:
+    require_files(settings)
+    scratch = run_dir / "serve.part"
+    try:
+        _fill(settings, scratch, manifest)
+        scratch.rename(run_dir / "serve")
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def _fill(settings: Settings, scratch: Path, manifest: dict) -> None:
+    started = datetime.fromisoformat(manifest["started"]).timestamp() if manifest["steps"] else 0.0
+    copied, missing, reused = [], [], []
+    for names, source, kind in ((SERVED_MODELS, settings.model_dir, "models"), (SERVED_PROCESSED, settings.processed_dir, "processed")):
+        (scratch / kind).mkdir(parents=True)
+        for name in names:
+            if _outdated(settings, name):
+                missing.append(f"{kind}/{name}")
+                continue
+            shutil.copy2(source / name, scratch / kind / name)
+            copied.append(f"{kind}/{name}")
+            if (source / name).stat().st_mtime < started:
+                reused.append(f"{kind}/{name}")
+    if write_vectors(scratch / "models", scratch / "processed") is None:
+        raise NotServable("The style vectors could not be packed, so nothing was served.")
+    copied.append(f"models/{VECTORS_FILE}")
+    write_bundle(settings, scratch / BUNDLE)
+    copied.append(BUNDLE)
+    manifest["served"] = {"copied": copied, "missing": missing, "reused": reused}
+    manifest["metrics"] = metrics(scratch / "models")
+
+
 def promote(settings: Settings | None = None, run_id: str | None = None, counts=corpus_counts) -> dict:
     settings = settings or get_settings()
-    if run_id is None:
-        run_id, manifest = _new_run(settings, "snapshot-", counts)
-        manifest["status"] = "built"
-    else:
-        manifest = read_manifest(settings.runs_dir / run_id)
-        if manifest is None:
-            raise ValueError(f"no run named {run_id} under {settings.runs_dir}")
-        if manifest.get("status") == "served" and (settings.runs_dir / run_id / "serve").is_dir():
-            manifest["promoted"] = _now()
-            write_manifest(settings.runs_dir / run_id, manifest)
-            write_pointer(settings, run_id)
-            return manifest
+    if run_id is not None:
+        return _serve(settings, run_id, _servable(settings, run_id))
+    from .ingest.lock import corpus_lock
+
+    with corpus_lock(settings, "a promote"):
+        return _snapshot(settings, counts)
+
+
+def _servable(settings: Settings, run_id: str) -> dict:
     run_dir = settings.runs_dir / run_id
-    copied, missing = [], []
-    for names, source, kind in ((SERVED_MODELS, settings.model_dir, "models"), (SERVED_PROCESSED, settings.processed_dir, "processed")):
-        target = run_dir / "serve" / kind
-        target.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            if (source / name).exists():
-                shutil.copy2(source / name, target / name)
-                copied.append(f"{kind}/{name}")
-            else:
-                missing.append(f"{kind}/{name}")
-    if write_vectors(run_dir / "serve" / "models", run_dir / "serve" / "processed") is not None:
-        copied.append(f"models/{VECTORS_FILE}")
+    manifest = read_manifest(run_dir)
+    if manifest is None:
+        raise NotServable(f"no run named {run_id} under {settings.runs_dir}")
+    if manifest.get("status") not in SERVABLE:
+        raise NotServable(f"Run {run_id} is {manifest.get('status')}, so it can't be served.")
+    if not (run_dir / "serve").is_dir():
+        raise NotServable(f"Run {run_id} never saved its own files, so it can't be served.")
+    return manifest
+
+
+def _require_whole_build(settings: Settings) -> None:
+    marked = read_manifest_like(settings.model_dir / BUILD) or {}
+    last = read_manifest(settings.runs_dir / str(marked.get("run"))) or {}
+    if last and last.get("status") not in SERVABLE:
+        raise NotServable(f"The working files are only part of a build, because run {last['id']} is {last.get('status')}. Finish it with python -m synergy pipeline --from STEP.")
+
+
+def _snapshot(settings: Settings, counts) -> dict:
+    _require_whole_build(settings)
+    require_files(settings)
+    run_id, manifest = _new_run(settings, "-snapshot", counts)
+    run_dir = settings.runs_dir / run_id
     try:
-        write_bundle(settings, run_dir / "serve" / BUNDLE)
-        copied.append(BUNDLE)
-    except FileNotFoundError as exc:
-        missing.append(f"{BUNDLE}: {exc}")
-    manifest["served"] = {"copied": copied, "missing": missing}
-    manifest["metrics"] = metrics(run_dir / "serve" / "models")
+        stage(settings, run_dir, manifest)
+    except BaseException as problem:
+        manifest["error"] = str(problem)
+        _finish(run_dir, manifest, "failed")
+        raise
+    _finish(run_dir, manifest, "built")
+    mark_build(settings, run_id)
+    return _serve(settings, run_id, manifest)
+
+
+def _serve(settings: Settings, run_id: str, manifest: dict) -> dict:
     manifest.update({"status": "served", "promoted": _now()})
-    write_manifest(run_dir, manifest)
+    write_manifest(settings.runs_dir / run_id, manifest)
     write_pointer(settings, run_id)
     prune(settings, current=run_id)
     return manifest
@@ -244,25 +370,32 @@ def write_pointer(settings: Settings, run_id: str) -> None:
     os.replace(scratch, settings.pointer_path)
 
 
+def _age(run: dict) -> tuple[str, str]:
+    return str(run.get("started") or ""), str(run["id"])
+
+
 def list_runs(settings: Settings | None = None) -> list[dict]:
     settings = settings or get_settings()
     current = settings.served_run()
     found = []
     if settings.runs_dir.is_dir():
-        for run_dir in sorted(settings.runs_dir.iterdir(), reverse=True):
+        for run_dir in settings.runs_dir.iterdir():
             manifest = read_manifest(run_dir)
             if manifest:
                 found.append({**manifest, "current": manifest["id"] == current})
-    return found
+    return sorted(found, key=_age, reverse=True)
 
 
 def prune(settings: Settings, current: str | None, keep: int = KEEP_RUNS) -> list[str]:
-    runs = [run["id"] for run in list_runs(settings)]
+    runs = list_runs(settings)
+    served = [run for run in runs if run.get("promoted") and (settings.runs_dir / run["id"] / "serve").is_dir()]
+    ids = {run["id"] for run in served}
+    others = [run for run in runs if run["id"] not in ids]
     removed = []
-    for run_id in runs[keep:]:
-        if run_id != current:
-            shutil.rmtree(settings.runs_dir / run_id, ignore_errors=True)
-            removed.append(run_id)
+    for run in [*sorted(served, key=lambda run: (run["promoted"], *_age(run)), reverse=True)[keep:], *others[keep:]]:
+        if run["id"] not in (current, settings.served_run()):
+            shutil.rmtree(settings.runs_dir / run["id"], ignore_errors=True)
+            removed.append(run["id"])
     return removed
 
 

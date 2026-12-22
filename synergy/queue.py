@@ -1,5 +1,6 @@
 import importlib
 import json
+import logging
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from kombu.exceptions import OperationalError
 
 from .config import Settings, get_settings
 
+logger = logging.getLogger(__name__)
 JOBS = {
     "windows": "synergy.ingest.window:_window_chunk",
     "features": "synergy.features.build:_extract",
@@ -21,7 +23,9 @@ JOBS = {
     "reingest": "synergy.db.reingest:_chunk",
 }
 PRIVATE = ("riot_api_key",)
+TASK = "synergy.job"
 WAIT_SECONDS = 12 * 3600
+REDELIVER_SECONDS = WAIT_SECONDS // 2
 PING_SECONDS = 3.0
 POLL_SECONDS = 2.0
 CONCURRENCY = 8
@@ -29,6 +33,10 @@ ERROR_TAIL = 4000
 
 
 class WorkersMissing(RuntimeError):
+    pass
+
+
+class WorkersBusy(WorkersMissing):
     pass
 
 
@@ -43,7 +51,7 @@ def _app() -> Celery:
         task_reject_on_worker_lost=True,
         worker_prefetch_multiplier=1,
         result_expires=WAIT_SECONDS,
-        broker_transport_options={"visibility_timeout": WAIT_SECONDS},
+        broker_transport_options={"visibility_timeout": REDELIVER_SECONDS},
         broker_connection_retry_on_startup=True,
         task_always_eager=settings.task_eager,
         task_eager_propagates=True,
@@ -76,7 +84,7 @@ def answer_request(request: Path, answer: Path) -> None:
     answer.write_text(json.dumps(run_job(found["name"], found["values"], found["args"])), encoding="utf-8")
 
 
-@app.task(name="synergy.job")
+@app.task(name=TASK)
 def job(name: str, values: dict, args: list):
     if app.conf.task_always_eager:
         return run_job(name, values, args)
@@ -98,6 +106,15 @@ def require_workers() -> None:
         raise WorkersMissing(f"The Celery broker at {app.conf.broker_url} is down. Start it with: docker compose up -d broker") from exc
     if not replies:
         raise WorkersMissing("No Celery workers are running. Start them with: python -m synergy worker")
+    left = _unfinished()
+    if left:
+        raise WorkersBusy(f"The workers still have {', '.join(sorted(left))} jobs from an earlier run. Try again when they finish.")
+
+
+def _unfinished() -> set[str]:
+    look = app.control.inspect(timeout=PING_SECONDS)
+    listings = [*(look.active() or {}).values(), *(look.reserved() or {}).values()]
+    return {str(task["args"][0]) for tasks in listings for task in tasks if task.get("name") == TASK}
 
 
 def fan_out(name: str, settings: Settings, calls: list[tuple]) -> list:
@@ -109,6 +126,23 @@ def fan_out(name: str, settings: Settings, calls: list[tuple]) -> list:
 
 
 def collect(found: GroupResult) -> list:
+    try:
+        return _collected(found)
+    except BaseException:
+        _abandon(found)
+        raise
+
+
+def _abandon(found: GroupResult) -> None:
+    if app.conf.task_always_eager:
+        return
+    try:
+        found.revoke()
+    except Exception as problem:
+        logger.warning("could not take the waiting jobs back: %s", problem)
+
+
+def _collected(found: GroupResult) -> list:
     deadline = time.monotonic() + WAIT_SECONDS
     while not found.ready():
         if time.monotonic() > deadline:

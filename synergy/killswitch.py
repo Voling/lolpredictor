@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import time
 
 import boto3
 
@@ -21,6 +22,7 @@ KEYS = (
     "API_CONCURRENCY",
 )
 COST = re.compile(r"ACTUAL (?:Amount: |Cost associated with this budget is )\$([0-9][0-9,]*(?:\.[0-9]+)?)")
+RETRY_SECONDS = (2.0, 6.0)
 PAUSED = "lolpredictor's backend is paused"
 RUNNING = "lolpredictor's backend is running again"
 
@@ -68,6 +70,20 @@ def _step(results: dict, step: str, action, *args) -> None:
     else:
         results[step] = {"ok": True, "detail": detail}
         log.info("%s %s", step, detail)
+
+
+def _steps(steps: list[tuple], pause) -> dict:
+    results = {}
+    for step in steps:
+        _step(results, *step)
+    for seconds in RETRY_SECONDS:
+        failed = [step for step in steps if not results[step[0]]["ok"]]
+        if not failed:
+            break
+        pause(seconds)
+        for step in failed:
+            _step(results, *step)
+    return results
 
 
 def _reserve(lam, function: str, count: int) -> str:
@@ -147,15 +163,18 @@ def _publish(sns, topic: str, subject: str, opening: str, results: dict) -> str:
     return "published"
 
 
-def trip(clients: dict, names: dict, cost: str | None = None) -> dict:
-    lam, results = clients["lambda"], {}
-    for role, function in names["functions"].items():
-        _step(results, f"{role}_concurrency", _reserve, lam, function, 0)
-    for role, uuid in names["mappings"].items():
-        _step(results, f"{role}_mapping", _switch_mapping, lam, uuid, False)
-    _step(results, "evaluate_pipe", _switch_pipe, clients["pipes"], names["pipe"], False)
-    _step(results, "sweep_rule", _switch_rule, clients["events"], names["rule"], False)
-    _step(results, "jobs_tasks", _stop_tasks, clients["ecs"], names["cluster"])
+def trip(clients: dict, names: dict, cost: str | None = None, pause=time.sleep) -> dict:
+    lam = clients["lambda"]
+    results = _steps(
+        [
+            *((f"{role}_concurrency", _reserve, lam, function, 0) for role, function in names["functions"].items()),
+            *((f"{role}_mapping", _switch_mapping, lam, uuid, False) for role, uuid in names["mappings"].items()),
+            ("evaluate_pipe", _switch_pipe, clients["pipes"], names["pipe"], False),
+            ("sweep_rule", _switch_rule, clients["events"], names["rule"], False),
+            ("jobs_tasks", _stop_tasks, clients["ecs"], names["cluster"]),
+        ],
+        pause,
+    )
     opening = f"{PAUSED} because this month's cost reached ${cost}." if cost else f"{PAUSED}."
     _step(results, "alerts", _publish, clients["sns"], names["topic"], PAUSED, opening, dict(results))
     return results
@@ -203,7 +222,11 @@ def handler(event, context):
     action, cost = parse(event, os.environ.get("KILLSWITCH_BUDGET"))
     clients, names = connect(), targets(os.environ)
     if action == "trip":
-        return trip(clients, names, cost)
+        results = trip(clients, names, cost)
+        failed = [step for step, result in results.items() if not result["ok"]]
+        if failed:
+            raise RuntimeError(f"the trip failed at {', '.join(failed)}")
+        return results
     if action == "restore":
         return restore(clients, names)
     return status(clients, names)

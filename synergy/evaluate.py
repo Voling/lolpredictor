@@ -2,6 +2,7 @@ import json
 import logging
 import shutil
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -42,25 +43,43 @@ logger = logging.getLogger(__name__)
 EVALUATED = "evaluated"
 TABLES =("participations", "opportunities", "event_responses", "objectives", "wards", "jungle_openings", "policy")
 BUNDLE_FILES = (*FIT_FILES, "habit_basis.npz", "movement_basis.npz", "embedding_basis.npz", "timeline_encoder.pt", "position_sigma.json")
+MOVES = "movement_transitions.npz"
+BASIS = ("style.json", "reduced.npz")
+NONE_USABLE = "We can't use any of this player's recent ranked games."
 STEPS = ("fetching", "loading", "features", "positions", "reactions", "tendencies", "habits", "movement", "embedding", "scoring")
+
+
+def missing_fits(settings: Settings) -> list[str]:
+    wanted = [settings.model_dir / name for name in (*BUNDLE_FILES, MOVES)] + [settings.processed_dir / "basis" / name for name in BASIS]
+    return [path.name for path in wanted if not path.exists()]
+
+
+def _served_bundle(settings: Settings) -> Path:
+    from .pipeline import NotServable, holds_served_build, other_build
+
+    run = settings.served_run()
+    if not run:
+        return settings.model_dir / BUNDLE
+    if not holds_served_build(settings):
+        raise NotServable(other_build(settings))
+    return settings.runs_dir / run / "serve" / BUNDLE
 
 
 def write_bundle(settings: Settings | None = None, target: Path | None = None) -> Path:
     settings = settings or get_settings()
-    run = settings.served_run()
-    target = target or (settings.runs_dir / run / "serve" / BUNDLE if run else settings.model_dir / BUNDLE)
-    target.mkdir(parents=True, exist_ok=True)
-    missing = [name for name in BUNDLE_FILES if not (settings.model_dir / name).exists()]
+    target = target or _served_bundle(settings)
+    missing = missing_fits(settings)
     if missing:
         raise FileNotFoundError(f"the model dir lacks {', '.join(missing)}; run the blocks and `python -m synergy fits` first")
+    target.mkdir(parents=True, exist_ok=True)
     for name in BUNDLE_FILES:
         shutil.copy2(settings.model_dir / name, target / name)
     save_priors(target / PRIORS_FILE, load_tendencies(settings.model_dir / TENDENCY_FIT))
-    with np.load(settings.model_dir / "movement_transitions.npz", allow_pickle=True) as moves:
+    with np.load(settings.model_dir / MOVES, allow_pickle=True) as moves:
         np.savez(target / "movement_world.npz", world=moves["world"], positions=moves["positions"], kappa=moves["kappa"])
     style = json.loads((settings.processed_dir / "basis" / "style.json").read_text(encoding="utf-8"))
     with np.load(settings.processed_dir / "basis" / "reduced.npz") as reduced:
-        np.savez(target / "standardise.npz", columns=np.array(style["columns"]), centre=reduced["centre"], spread=reduced["spread"])
+        np.savez(target / "standardise.npz", columns=np.array(style["columns"]), centre=reduced["centre"], spread=reduced["spread"], season=np.array(settings.season))
     return target
 
 
@@ -70,6 +89,7 @@ class Bundle:
         with np.load(folder / "standardise.npz") as data:
             self.columns = [str(name) for name in data["columns"]]
             self.centre, self.spread = data["centre"].astype(float), data["spread"].astype(float)
+            self.season = int(data["season"]) if "season" in data.files else None
         self.priority = load_cells(folder / PRIORITY_FIT)
         self.reaction = [load_cells(folder / name) for name in REACTION_FITS]
         self.tendency = load_tendencies(folder / TENDENCY_FIT)
@@ -147,6 +167,8 @@ def embedding_rows(games: list[tuple[dict, dict]], puuid: str, encoder_path: Pat
 
     saved = torch.load(encoder_path, map_location="cpu", weights_only=False)
     config, state = saved["config"], saved["state_dict"]
+    if config.get("identity_conditioning", False):
+        raise ValueError("the timeline encoder was trained with identity conditioning, which the evaluator can't apply")
     rows = [row for match, window in games for row in encode_match(match, window, int(config["minutes"])) if row["puuid"] == puuid]
     if not rows:
         return pd.DataFrame(columns=[*KEY, *EMBED_COLUMNS])
@@ -192,7 +214,8 @@ def embedding_rows(games: list[tuple[dict, dict]], puuid: str, encoder_path: Pat
 
 class Evaluator:
     def __init__(self, bundle: Bundle, settings: Settings, progress=lambda step, done, total: None):
-        self.bundle, self.settings, self.progress = bundle, settings, progress
+        self.bundle, self.progress = bundle, progress
+        self.settings = settings if bundle.season is None else replace(settings, season=bundle.season)
 
     def _step(self, name: str, done: int = 0, total: int = 0) -> None:
         logger.info("evaluate: %s %s/%s", name, done, total)
@@ -221,7 +244,9 @@ class Evaluator:
         self._step("loading", 0, len(games))
         match_ids = self.load(games)
         if not match_ids:
-            raise ValueError("none of the games could be loaded")
+            from .api.downloads import NoGames
+
+            raise NoGames(NONE_USABLE)
         self._step("features")
         _extract(settings, match_ids, 0)
         for name in TABLES:
@@ -303,15 +328,19 @@ class Evaluator:
             "exposure": exposure_rows,
             "exposure_columns": exposure_columns,
             "games": len(match_ids),
+            "match_ids": match_ids,
             "seats_total": int(len(mine)),
         }
 
 
 def profile_of(puuid: str, games: list[tuple[str, dict, dict]], account: dict, league: list[dict], result: dict) -> dict:
     champions, positions, wins, by_position, ended = {}, {}, [], {}, []
-    for _, match, _ in games:
+    kept = set(result["match_ids"]) if "match_ids" in result else {match_id for match_id, *_ in games}
+    for match_id, match, _ in games:
         info = match["info"]
         ended.append(int(info.get("gameEndTimestamp") or int(info.get("gameCreation", 0)) + int(info.get("gameDuration", 0))))
+        if match_id not in kept:
+            continue
         for participant in info["participants"]:
             if participant["puuid"] != puuid:
                 continue

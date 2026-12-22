@@ -135,6 +135,10 @@ resource "aws_cloudfront_distribution" "site" {
   aliases             = local.custom_domain ? [var.domain_name] : []
   web_acl_id          = aws_wafv2_web_acl.site.arn
 
+  lifecycle {
+    prevent_destroy = true
+  }
+
   origin {
     origin_id                = "site"
     domain_name              = aws_s3_bucket.site.bucket_regional_domain_name

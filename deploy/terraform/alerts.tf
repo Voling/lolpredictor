@@ -24,6 +24,28 @@ resource "aws_sns_topic_subscription" "alerts" {
   endpoint  = var.alert_email
 }
 
+check "alert_email" {
+  assert {
+    condition     = var.alert_email != ""
+    error_message = "alert_email is empty, so nobody hears about dead letters, a rejected Riot key or a killswitch that failed."
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "killswitch_errors" {
+  alarm_name          = "${var.name}-killswitch-errors"
+  alarm_description   = "The killswitch could not pause everything. Run python -m synergy killswitch --status, then --trip"
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = "${var.name}-killswitch" }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
 resource "aws_cloudwatch_metric_alarm" "dead_letters" {
   for_each            = local.dead_letter_queues
   alarm_name          = "${var.name}-${each.key}-dead-letters"

@@ -42,7 +42,7 @@ class Cache:
         return self._build
 
     def _key(self, namespace: str, name: str) -> str:
-        return f"{PREFIX}:{namespace}:{name}"
+        return f"{PREFIX}:{namespace}:{self.settings.served_run() or 'working'}:{name}"
 
     def _versioned(self, namespace: str, name: str) -> str:
         return f"{PREFIX}:{self.build}:{namespace}:{name}"
