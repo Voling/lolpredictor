@@ -184,6 +184,8 @@ def _pending(user: str, name: str) -> dict | None:
 
 
 def _refresh(user: str, name: str) -> dict:
+    if "#" in name:
+        name = riot_id_of(name)
     service = _ready()
     latest = None
     try:

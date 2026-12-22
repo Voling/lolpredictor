@@ -275,3 +275,21 @@ def test_an_answer_that_is_not_json_is_a_passing_failure():
 
     # then
     assert type(odd.value) is LinkError and "couldn't reach Riot" in str(odd.value)
+
+
+def test_accounts_in_southeast_asia_are_asked_on_the_asia_host_and_matches_on_their_own():
+    # given
+    table, asked = LocalTable(), []
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: asked.append((request.url.host.split(".")[0], request.url.path.split("/")[2])) or httpx.Response(200, json={})))
+    riot = RiotAccounts(lambda: "key", "sg2", "sea", RiotLimiter(table, PERSONAL, clock=lambda: START), client)
+
+    # when
+    riot.account("a#sg2")
+    riot.account_by_puuid("p")
+    riot.match_ids("p", "ranked")
+    riot.game("SG2_1")
+    riot.league("p")
+
+    # then
+    assert asked == [("asia", "account")] * 2 + [("sea", "match")] * 3 + [("sg2", "league")]
+    assert {route: table.get(LIMITS, f"{route}#120")["used"] for route in ("asia", "sea", "sg2")} == {"asia": 2, "sea": 3, "sg2": 1}

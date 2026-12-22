@@ -12,6 +12,7 @@ import httpx
 import jwt
 
 from ..config import Settings
+from ..riot.routing import account_region
 
 ICONS = tuple(range(29))
 DAY = 86_400
@@ -496,8 +497,9 @@ class LocalTable:
 class RiotAccounts:
     def __init__(self, key, platform: str, region: str, limiter, client: httpx.Client | None = None):
         self.key, self.limiter, self.client = key, limiter, client or httpx.Client(timeout=TIMEOUT)
-        self.platform, self.region = platform, region
-        self.account_host = f"https://{region}.api.riotgames.com"
+        self.platform, self.region, self.account_region = platform, region, account_region(region)
+        self.region_host = f"https://{region}.api.riotgames.com"
+        self.account_host = f"https://{self.account_region}.api.riotgames.com"
         self.platform_host = f"https://{platform}.api.riotgames.com"
 
     def _ask(self, route: str, *urls: str, typed: bool = False) -> list:
@@ -545,14 +547,14 @@ class RiotAccounts:
             raise LinkError(UNREACHABLE) from exc
 
     def _match_url(self, match_id: str) -> str:
-        return f"{self.account_host}/lol/match/v5/matches/{quote(match_id, safe='')}"
+        return f"{self.region_host}/lol/match/v5/matches/{quote(match_id, safe='')}"
 
     def account(self, riot_id: str) -> dict:
         name, _, tag = riot_id_of(riot_id).partition("#")
-        return self._ask(self.region, f"{self.account_host}/riot/account/v1/accounts/by-riot-id/{quote(name, safe='')}/{quote(tag, safe='')}", typed=True)[0]
+        return self._ask(self.account_region, f"{self.account_host}/riot/account/v1/accounts/by-riot-id/{quote(name, safe='')}/{quote(tag, safe='')}", typed=True)[0]
 
     def account_by_puuid(self, puuid: str) -> dict:
-        return self._ask(self.region, f"{self.account_host}/riot/account/v1/accounts/by-puuid/{quote(puuid, safe='')}")[0]
+        return self._ask(self.account_region, f"{self.account_host}/riot/account/v1/accounts/by-puuid/{quote(puuid, safe='')}")[0]
 
     def league(self, puuid: str) -> list[dict]:
         return list(self._ask(self.platform, f"{self.platform_host}/lol/league/v4/entries/by-puuid/{quote(puuid, safe='')}")[0])
@@ -561,7 +563,7 @@ class RiotAccounts:
         return int(self._ask(self.platform, f"{self.platform_host}/lol/summoner/v4/summoners/by-puuid/{quote(puuid, safe='')}")[0]["profileIconId"])
 
     def match_ids(self, puuid: str, kind: str, count: int = 100) -> list[str]:
-        return list(self._ask(self.region, f"{self.account_host}/lol/match/v5/matches/by-puuid/{quote(puuid, safe='')}/ids?type={kind}&count={count}")[0])
+        return list(self._ask(self.region, f"{self.region_host}/lol/match/v5/matches/by-puuid/{quote(puuid, safe='')}/ids?type={kind}&count={count}")[0])
 
     def match(self, match_id: str) -> dict:
         return self._ask(self.region, self._match_url(match_id))[0]

@@ -296,6 +296,49 @@ def test_input_errors_keep_their_words_while_our_own_reach_the_server_log_and_an
     assert "Expecting value" in str(escaped.value)
 
 
+@pytest.mark.parametrize("name", ["a#b#c", "#x", "x#"])
+def test_a_riot_id_that_cannot_be_read_is_an_input_error_on_every_route(site, serving_settings, name):
+    # given
+    local = TestClient(server.create_app(public=False), raise_server_exceptions=False)
+    path = name.replace("#", "%23")
+
+    # when
+    public = [
+        site.pair(name, headers=LINKED),
+        site.pair(headers=LINKED, a=name),
+        site.pair(name, a="Ann#NA1"),
+        site.pair(a=name),
+        site.friends("Bob#NA1", headers=PLAIN, me=name),
+        site.friends("Bob#NA1", me=name),
+        site.web.post("/api/refresh", json={"riot_id": f"{name} "}),
+        site.web.post("/api/link", json={"riot_id": f"{name} "}, headers=PLAIN),
+    ]
+    own = [
+        local.get(f"/api/players/{path}"),
+        local.get(f"/api/partners/{path}"),
+        local.get("/api/pair", params={"a": "Ann#NA1", "b": name}),
+        local.get("/api/friends", params={"me": name, "friends": ["Bob#NA1"]}),
+        local.post("/api/team", json={"players": ["Ann#NA1", name]}),
+        local.post("/api/lineup", json={"players": {"top": name, "jungle": "Bob#NA1", "mid": "Cat#NA1", "bot": "Dan#NA1", "support": "Ann#NA1"}}),
+    ]
+
+    # then
+    assert [found.status_code for found in public + own] == [400] * 14 and all("name#tag" in found.json()["detail"] for found in public + own)
+    assert site.asked == [] and site.visitors() == (0, 0) and site.used("user#linked") == 0
+
+
+def test_an_unreadable_friend_is_a_row_of_its_own_and_costs_nothing(site):
+    # given
+    names = ("Bob#NA1", "a#b#c")
+
+    # when
+    found = site.friends(*names, headers=PLAIN, me="Ann#NA1")
+
+    # then
+    assert found.status_code == 200 and found.json()["remaining"] == 19
+    assert [(row["riot_id"], row.get("score") is not None) for row in found.json()["friends"]] == [("Bob#NA1", True), ("a#b#c", False)]
+
+
 def test_a_duo_scored_without_all_its_customs_is_checked_again_and_a_whole_one_until_a_new_custom_appears(site, monkeypatch):
     # given
     answers, scored, real = [([], False), ([], True), ([], True), ([], False), ([{"match_id": "NA1_9", "seats": []}], True)], [], site.service.pair_score
@@ -358,6 +401,6 @@ def test_a_visitor_can_refresh_and_the_name_never_reaches_another_riot_path(site
     refreshed = site.web.post("/api/refresh", json={"riot_id": "Bob#NA1"}).json()
 
     # then
-    assert asked == [] and dots[0].json()["pending"]["message"] == dots[1].json()["detail"] == dots[2].json()["message"] == "Enter your Riot ID as name#tag."
+    assert asked == [] and dots[0].json()["pending"]["message"] == dots[1].json()["detail"] == dots[2].json()["detail"] == "Enter your Riot ID as name#tag."
     assert refreshed["pending"]["status"] == REQUESTED and site.queued == ["b"]
     assert refreshed["message"].startswith("We're pulling Bob#NA1's newest games now.")
