@@ -14,7 +14,7 @@ def truncate_timeline(timeline: dict, minutes: int = WINDOW_MINUTES) -> dict:
     info = timeline.get("info", {})
     frames = []
     for frame in info.get("frames") or []:
-        if int(frame.get("timestamp", 0)) > limit:
+        if len(frames) > minutes or round(int(frame.get("timestamp", 0)) / 60000) > minutes:
             continue
         frames.append(
             {

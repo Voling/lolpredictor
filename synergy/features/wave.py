@@ -1,4 +1,4 @@
-from .regions import MAP_SPAN, REGIONS, region_of
+from .regions import MIDLINE, REGIONS, region_of
 from .timeline import ParsedTimeline
 
 LANE_PREFIX = {"TOP": "LANE_TOP", "MIDDLE": "LANE_MID", "BOTTOM": "LANE_BOT", "UTILITY": "LANE_BOT"}
@@ -19,7 +19,7 @@ OFF_LANE = "off_lane"
 
 
 def lane_progress(x: float, y: float, team: int) -> float:
-    progress = (x + y) / MAP_SPAN
+    progress = (x + y) / MIDLINE
     return 2.0 - progress if team == 200 else progress
 
 

@@ -234,6 +234,8 @@ def build_tables(
     reports: bool = True,
     workers: int | None = None,
 ) -> dict[str, pd.DataFrame]:
+    from ..deep.stream import calibrate_sigma
+
     settings = settings or get_settings()
     owned = store is None
     store = store or Store(settings)
@@ -241,6 +243,7 @@ def build_tables(
         settings.processed_dir.mkdir(parents=True, exist_ok=True)
         allowed = qualifying_matches(store, settings)
         wanted = [m for m in store.match_ids() if allowed is None or m in allowed]
+        calibrate_sigma(settings)
         workers = workers if workers is not None else max(1, min(8, (os.cpu_count() or 2) // 2))
         chunks = _split(wanted, workers)
         logger.info("extracting %s matches across %s workers", len(wanted), len(chunks))

@@ -7,9 +7,9 @@ from scipy.stats import norm
 
 from ..chunks import ChunkWriter, merge
 from ..config import Settings, get_settings
-from ..deep.stream import SEATS, _by_match, _seat_points, event_rows, frame_tracks, seat_table
+from ..deep.stream import SEATS, _by_match, _seat_points, event_rows, frame_tracks, minute_farm, seat_table
 from ..ingest.store import Store
-from .cells import SeatIndex, evidence_shares, fit_cells, moment_kappa, write_cells
+from .cells import SeatIndex, evidence_shares, exposure_kappas, fit_cells, write_cells
 from .fits import PRIORITY_FIT, save_cells
 from .posterior import bridge_at, dead_mask, load_sigma, progress_moments, region_mass, top_regions, wave_mass
 from .regions import REGION_INDEX
@@ -97,8 +97,7 @@ def _seat_pass(points, spans, spot, blue_of, roles, sigma, filtered: bool) -> di
         prefix = LANE_PREFIX.get(role)
         if prefix is not None:
             out["in_lane"][seat] = np.where(live, masses[:, _zones[prefix]].sum(axis=1), 0.0)
-        cs = spot["cs"][seat]
-        farmed = np.where(floor > 0, cs[floor] - cs[np.clip(floor - 1, 0, None)], 0.0)
+        farmed = minute_farm(spot["cs"][seat], floor - 1 if filtered else floor)
         out["farmed"][seat] = farmed
         waves = wave_mass(masses, mix, team, role, farmed, ~live)
         out["push"][seat], out["defensive"][seat] = waves[:, 0], waves[:, 1]
@@ -284,7 +283,7 @@ def build_priority(settings: Settings | None = None, limit: int | None = None, r
     counts = gather_counts([Path(path) for _, path in written], index, target)
     for _, path in written:
         Path(path).unlink(missing_ok=True)
-    kappas = [moment_kappa(counts, index, step) for step in range(len(SITUATIONS))]
+    kappas = exposure_kappas(counts, index, TICK_UNIT)
     fit = fit_cells(counts, index, SITUATIONS, OUTCOMES, "prio", scale=settings.cell_prior_scale, unit=TICK_UNIT, kappa=kappas)
     save_cells(settings.model_dir / PRIORITY_FIT, fit, index.positions)
     write_cells(settings.processed_dir / TABLE, [(fit, counts)], index, PRIORITY_COLUMNS)
