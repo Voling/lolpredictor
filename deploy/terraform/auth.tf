@@ -26,7 +26,8 @@ resource "aws_cognito_user_pool" "users" {
   }
 
   lambda_config {
-    pre_sign_up = aws_lambda_function.signup_gate.arn
+    pre_sign_up       = aws_lambda_function.signup_gate.arn
+    post_confirmation = aws_lambda_function.signup_gate.arn
   }
 }
 
@@ -46,6 +47,10 @@ resource "aws_cognito_user_pool_client" "site" {
   access_token_validity                = 60
   id_token_validity                    = 60
   refresh_token_validity               = 30
+
+  lifecycle {
+    prevent_destroy = true
+  }
 
   token_validity_units {
     access_token  = "minutes"
