@@ -66,6 +66,10 @@ class NotServable(ValueError):
     pass
 
 
+class MixedCorpus(ValueError):
+    pass
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -159,7 +163,21 @@ def run_pipeline(
     from .ingest.lock import corpus_lock
 
     with corpus_lock(settings, "a pipeline run"):
+        refuse_mixed_corpus(settings)
         return _run(settings, steps, complete, promote_after, runner, counts)
+
+
+def refuse_mixed_corpus(settings: Settings) -> None:
+    from .ingest.store import EVERYTHING, Store, parse_batches
+    from .ingest.synthetic import SYNTHETIC
+
+    if EVERYTHING not in parse_batches(settings.corpus_batches):
+        return
+    with Store(settings) as store, store.conn.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) FILTER (WHERE source = %s) AS made_up, COUNT(*) AS matches FROM matches", (SYNTHETIC,))
+        found = cursor.fetchone()
+    if 0 < found["made_up"] < found["matches"]:
+        raise MixedCorpus(f"The corpus has {found['made_up']:,} made up games among the real ones. Use --batches crawl to leave them out.")
 
 
 def _run(settings: Settings, steps: list[str], complete: bool, promote_after: bool, runner, counts) -> dict:
@@ -262,7 +280,15 @@ def _outdated(settings: Settings, name: str) -> bool:
 def stage(settings: Settings, run_dir: Path, manifest: dict) -> None:
     require_files(settings)
     scratch = run_dir / "serve.part"
-    shutil.rmtree(scratch, ignore_errors=True)
+    try:
+        _fill(settings, scratch, manifest)
+        scratch.rename(run_dir / "serve")
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def _fill(settings: Settings, scratch: Path, manifest: dict) -> None:
     started = datetime.fromisoformat(manifest["started"]).timestamp() if manifest["steps"] else 0.0
     copied, missing, reused = [], [], []
     for names, source, kind in ((SERVED_MODELS, settings.model_dir, "models"), (SERVED_PROCESSED, settings.processed_dir, "processed")):
@@ -282,7 +308,6 @@ def stage(settings: Settings, run_dir: Path, manifest: dict) -> None:
     copied.append(BUNDLE)
     manifest["served"] = {"copied": copied, "missing": missing, "reused": reused}
     manifest["metrics"] = metrics(scratch / "models")
-    scratch.rename(run_dir / "serve")
 
 
 def promote(settings: Settings | None = None, run_id: str | None = None, counts=corpus_counts) -> dict:
@@ -307,7 +332,15 @@ def _servable(settings: Settings, run_id: str) -> dict:
     return manifest
 
 
+def _require_whole_build(settings: Settings) -> None:
+    marked = read_manifest_like(settings.model_dir / BUILD) or {}
+    last = read_manifest(settings.runs_dir / str(marked.get("run"))) or {}
+    if last and last.get("status") not in SERVABLE:
+        raise NotServable(f"The working files are only part of a build, because run {last['id']} is {last.get('status')}. Finish it with python -m synergy pipeline --from STEP.")
+
+
 def _snapshot(settings: Settings, counts) -> dict:
+    _require_whole_build(settings)
     require_files(settings)
     run_id, manifest = _new_run(settings, "-snapshot", counts)
     run_dir = settings.runs_dir / run_id

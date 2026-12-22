@@ -8,7 +8,7 @@ from .config import get_settings
 from .features.build import build_tables
 from .ingest.seeder import crawl
 from .ingest.store import Store
-from .ingest.synthetic import generate
+from .ingest.synthetic import SYNTHETIC, generate
 from .ml.score import SynergyService
 from .ml.train import train
 
@@ -346,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "pipeline":
         from .ingest.lock import CorpusBusy
         from .ingest.store import parse_batches
-        from .pipeline import run_pipeline
+        from .pipeline import MixedCorpus, run_pipeline
         from .queue import WorkersMissing
 
         if args.batches:
@@ -357,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
         try:
             manifest = run_pipeline(settings, start=args.start, stop=args.stop, network=args.network, promote_after=not args.no_promote)
-        except (CorpusBusy, WorkersMissing) as problem:
+        except (CorpusBusy, MixedCorpus, WorkersMissing) as problem:
             print(problem, file=sys.stderr)
             return 1
         _report({key: manifest.get(key) for key in ("id", "status", "error", "steps", "served", "metrics") if key != "error" or key in manifest})
@@ -479,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "synthetic":
-        return _synthetic(settings, args.force, lambda: _report(generate(matches=args.matches, players=args.players, seed=args.seed, settings=settings)))
+        return _synthetic(settings, args.force, lambda: _report(generate(matches=args.matches, players=args.players, seed=args.seed, settings=settings, source=SYNTHETIC)))
 
     if args.command == "window":
         from .ingest.window import build_windows
@@ -667,7 +667,8 @@ def main(argv: list[str] | None = None) -> int:
         from .ingest.window import build_windows
 
         def build():
-            generate(matches=args.matches, players=args.players, settings=settings)
+            settings.corpus_batches = "all"
+            generate(matches=args.matches, players=args.players, settings=settings, source=SYNTHETIC)
             build_windows(settings)
             build_tables(settings)
             _report(train(settings))

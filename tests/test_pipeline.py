@@ -215,6 +215,7 @@ def test_working_files_with_one_missing_are_not_served(tmp_path, database_url, l
     settings = Settings(data_dir=tmp_path, database_url=database_url)
     _working(settings)
     served = run_pipeline(settings, runner=_fine, counts=_counts)["id"]
+    kept = (tmp_path / lost).read_bytes()
     (tmp_path / lost).unlink()
 
     # when
@@ -227,6 +228,9 @@ def test_working_files_with_one_missing_are_not_served(tmp_path, database_url, l
     assert run["status"] == "failed" and lost.rsplit("/", 1)[1] in run["error"]
     assert settings.served_run() == served and not (settings.runs_dir / run["id"] / "serve").exists()
     assert len(list_runs(settings)) == 2
+    (tmp_path / lost).write_bytes(kept)
+    with pytest.raises(NotServable, match="only part of a build"):
+        promote(settings, counts=_counts)
 
 
 def test_a_run_that_stops_early_is_not_served(tmp_path):
@@ -291,7 +295,7 @@ def test_a_copy_that_breaks_off_leaves_the_served_run_alone(tmp_path, monkeypatc
 
     # then
     assert broken["status"] == "failed" and broken["error"] == "no space left"
-    assert settings.served_run() == served and not (settings.runs_dir / broken["id"] / "serve").exists()
+    assert settings.served_run() == served and not list((settings.runs_dir / broken["id"]).glob("serve*"))
 
 
 def test_runs_saved_by_older_code_stay_listed_and_only_served_ones_can_be_promoted(tmp_path):
@@ -473,10 +477,33 @@ def test_made_up_games_need_an_empty_corpus_or_force(tmp_path, fresh_database_ur
     everything = cli.main(["all", "--players", "12", "--matches", "4"])
     with Store(settings) as store:
         kept = store.counts()["matches"]
+        settings.corpus_batches = "crawl"
+        counted_as_real = len(store.corpus_ids())
     forced = cli.main([*small, "--matches", "4", "--force"])
     with Store(settings) as store:
         grown = store.counts()["matches"]
 
     # then
     assert (first, again, everything, forced) == (0, 1, 1, 0)
-    assert kept == 2 and grown == 4
+    assert kept == 2 and grown == 4 and counted_as_real == 0
+
+
+def test_made_up_games_among_real_ones_are_not_trained_on_unless_left_out(tmp_path, fresh_database_url, monkeypatch):
+    # given
+    from synergy.ingest.synthetic import SYNTHETIC, generate
+
+    settings = Settings(data_dir=tmp_path, database_url=fresh_database_url)
+    _working(settings)
+    monkeypatch.setattr(pipeline, "run_step", lambda *_: 0)
+    generate(matches=2, players=12, settings=settings, source=SYNTHETIC)
+    alone = run_pipeline(settings, start="duos", counts=_counts)
+    generate(matches=1, players=12, settings=settings)
+
+    # when
+    with pytest.raises(pipeline.MixedCorpus) as refused:
+        run_pipeline(settings, start="duos", counts=_counts)
+    settings.corpus_batches = "crawl"
+    crawl = run_pipeline(settings, start="duos", counts=_counts)
+
+    # then
+    assert alone["status"] == crawl["status"] == "served" and "--batches crawl" in str(refused.value)
