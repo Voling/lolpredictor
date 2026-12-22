@@ -295,3 +295,77 @@ def test_the_profile_notes_the_newest_game_that_was_read():
 
     # then
     assert profile["latest_game"] == 1_790_101_500 and profile["main_champion"] == "Garen" and profile["games"] == 2
+
+
+def test_the_profile_counts_only_the_games_the_evaluator_kept():
+    # given
+    from synergy.evaluate import profile_of
+
+    def game(match_id, champion, position, created):
+        seat = {"puuid": "p", "championName": champion, "teamPosition": position, "win": champion == "Garen"}
+        return match_id, {"info": {"gameCreation": created, "gameDuration": 0, "participants": [seat]}}, {}
+
+    games = [game("m1", "Garen", "TOP", 1_000_000), game("remake", "Lux", "MIDDLE", 3_000_000), game("m2", "Garen", "TOP", 2_000_000), game("old", "Lux", "MIDDLE", 500_000)]
+    result = {"games": 2, "match_ids": ["m1", "m2"], "position": ["TOP"], "seats": [2]}
+
+    # when
+    profile = profile_of("p", games, {}, [], result)
+
+    # then
+    assert profile["champions"] == {"TOP": {"Garen": 2}} and profile["champion_pool"] == 1
+    assert profile["winrate"] == 1.0 and profile["main_position"] == "TOP" and profile["games"] == 2
+    assert profile["latest_game"] == 3_000
+
+
+def _evaluator(tmp_path, database_url, season):
+    from synergy.evaluate import Evaluator
+    from synergy.features.posterior import SIGMA_FILE
+
+    class _Bundle:
+        folder = tmp_path / "bundle"
+
+    _Bundle.season = season
+    _Bundle.folder.mkdir()
+    (_Bundle.folder / SIGMA_FILE).write_text("{}")
+    return Evaluator(_Bundle(), Settings(data_dir=tmp_path / "data", database_url=database_url, season=16))
+
+
+def test_a_player_whose_games_are_all_from_another_season_is_not_our_failure(tmp_path, fresh_database_url):
+    # given
+    table = LocalTable()
+    table.put(EVAL, "p", {"status": REQUESTED, "requested": int(START)})
+    games = [("NA1_1", {"metadata": {"matchId": "NA1_1"}, "info": {"gameVersion": "17.1.1.1", "participants": []}}, {"info": {"frames": []}})]
+    evaluator, sent = _evaluator(tmp_path, fresh_database_url, None), []
+
+    # when
+    run_claimed("p", table, "task-a", Settings(evaluate_queue="q"), lambda progress: evaluator.run("p", games), lambda **message: sent.append(message), clock=lambda: START, beat=lambda *_: lambda: None)
+
+    # then
+    state = table.get(EVAL, "p")
+    assert state["status"] == FAILED and state["kind"] == PLAYER and sent == []
+
+
+def test_the_evaluator_follows_the_season_its_bundle_was_built_for(tmp_path, fresh_database_url):
+    # given
+    evaluator = _evaluator(tmp_path, fresh_database_url, 17)
+
+    # when
+    season = evaluator.settings.season
+
+    # then
+    assert season == 17
+
+
+def test_an_encoder_that_needs_the_champion_and_role_is_refused(tmp_path):
+    # given
+    torch = pytest.importorskip("torch")
+    from synergy.evaluate import embedding_rows
+
+    torch.save({"config": {"identity_conditioning": True, "minutes": 15}, "state_dict": {}}, tmp_path / "encoder.pt")
+
+    # when
+    with pytest.raises(ValueError) as refused:
+        embedding_rows([], "p", tmp_path / "encoder.pt", {})
+
+    # then
+    assert "identity conditioning" in str(refused.value)

@@ -46,6 +46,23 @@ def _build_blocks(settings, only: list[str] | None, resume: bool = False) -> dic
     return out
 
 
+def _synthetic(settings, force: bool, build) -> int:
+    from .ingest.lock import CorpusBusy, corpus_lock
+
+    try:
+        with corpus_lock(settings, "a synthetic build"):
+            with Store(settings) as store:
+                matches = store.counts()["matches"]
+            if matches and not force:
+                print(f"The corpus already has {matches:,} games. Use --force to add made up ones to it.", file=sys.stderr)
+                return 1
+            build()
+    except CorpusBusy as problem:
+        print(problem, file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="synergy")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -112,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     synth_cmd.add_argument("--matches", type=int, default=400)
     synth_cmd.add_argument("--players", type=int, default=120)
     synth_cmd.add_argument("--seed", type=int, default=7)
+    synth_cmd.add_argument("--force", action="store_true", help="add the made up games even when the corpus already has games")
 
     window_cmd = sub.add_parser("window", help="cut raw timelines down to the first 15 minutes")
     window_cmd.add_argument("--minutes", type=int, default=None, help="defaults to FEATURE_MINUTES")
@@ -231,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     all_cmd = sub.add_parser("all", help="synthetic corpus, features and training in one go")
     all_cmd.add_argument("--matches", type=int, default=400)
     all_cmd.add_argument("--players", type=int, default=120)
+    all_cmd.add_argument("--force", action="store_true", help="add the made up games even when the corpus already has games")
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -341,8 +360,8 @@ def main(argv: list[str] | None = None) -> int:
         except (CorpusBusy, WorkersMissing) as problem:
             print(problem, file=sys.stderr)
             return 1
-        _report({key: manifest.get(key) for key in ("id", "status", "steps", "served", "metrics")})
-        return 0 if manifest["status"] in ("built", "served") else 1
+        _report({key: manifest.get(key) for key in ("id", "status", "error", "steps", "served", "metrics") if key != "error" or key in manifest})
+        return 0 if manifest["status"] in ("built", "served", "partial") else 1
 
     if args.command == "contributed":
         from .ingest.contributed import MissingKey, contribute
@@ -385,7 +404,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bundle":
         from .evaluate import write_bundle
 
-        _report({"bundle": str(write_bundle(settings))})
+        try:
+            _report({"bundle": str(write_bundle(settings))})
+        except (ValueError, FileNotFoundError) as problem:
+            print(problem, file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "fits":
@@ -398,9 +421,13 @@ def main(argv: list[str] | None = None) -> int:
         import shutil
 
         from .features.exposure import EXPOSURE_TABLE, write_exposure
+        from .pipeline import holds_served_build, other_build
 
+        matches = holds_served_build(settings)
         report = write_exposure(settings)
-        if settings.served_run():
+        if settings.served_run() and not matches:
+            print(other_build(settings), file=sys.stderr)
+        elif settings.served_run():
             settings.served_processed_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(report["path"], settings.served_processed_dir / EXPOSURE_TABLE)
             report["served"] = str(settings.served_processed_dir / EXPOSURE_TABLE)
@@ -417,7 +444,11 @@ def main(argv: list[str] | None = None) -> int:
         import pandas as pd
 
         from .features.pools import PLAYER_CHAMPIONS, top_champions
+        from .pipeline import holds_served_build, other_build
 
+        if settings.served_run() and not holds_served_build(settings):
+            print(other_build(settings), file=sys.stderr)
+            return 1
         seats = pd.read_parquet(settings.processed_dir / "participations.parquet", columns=["puuid", "position", "champion_name", "game_creation"])
         profiled = set(pd.read_parquet(settings.served_processed_dir / "player_profiles.parquet", columns=["puuid"])["puuid"])
         table = top_champions(seats, profiled)
@@ -436,15 +467,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if written is not None else 1
 
     if args.command == "promote":
-        from .pipeline import promote
+        from .ingest.lock import CorpusBusy
+        from .pipeline import NotServable, promote
 
-        manifest = promote(settings, args.id)
+        try:
+            manifest = promote(settings, args.id)
+        except (CorpusBusy, NotServable) as problem:
+            print(problem, file=sys.stderr)
+            return 1
         _report({key: manifest.get(key) for key in ("id", "status", "served", "metrics")})
         return 0
 
     if args.command == "synthetic":
-        _report(generate(matches=args.matches, players=args.players, seed=args.seed, settings=settings))
-        return 0
+        return _synthetic(settings, args.force, lambda: _report(generate(matches=args.matches, players=args.players, seed=args.seed, settings=settings)))
 
     if args.command == "window":
         from .ingest.window import build_windows
@@ -631,11 +666,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "all":
         from .ingest.window import build_windows
 
-        generate(matches=args.matches, players=args.players, settings=settings)
-        build_windows(settings)
-        build_tables(settings)
-        _report(train(settings))
-        return 0
+        def build():
+            generate(matches=args.matches, players=args.players, settings=settings)
+            build_windows(settings)
+            build_tables(settings)
+            _report(train(settings))
+
+        return _synthetic(settings, args.force, build)
 
     return 1
 
