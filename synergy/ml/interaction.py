@@ -15,7 +15,7 @@ from scipy import sparse
 
 from ..config import Settings, get_settings
 from ..deep.stream import SEATS
-from ..deep.walk import MatchWalk, batches
+from ..deep.walk import WALK_FILE, MatchWalk, batches, load_walk
 from ..features.positions import KEY, UNKNOWN
 from .gold import TEAM_PAIRS, TEAM_SIZE, team_advantage
 from .serving import role_centres_of
@@ -40,10 +40,12 @@ TERMS = ("linear", "solo", "pair")
 
 def seat_matrix(settings: Settings, stream: str = "stream.npz", cache: bool = True) -> dict:
     kept = settings.processed_dir / f"seats_{stream}"
+    sources = json.dumps(fingerprint([settings.processed_dir / stream, settings.model_dir / WALK_FILE]))
     if cache and kept.exists():
-        stored = np.load(kept, allow_pickle=True)
-        print(f"seat encodings from cache {kept.name}", flush=True)
-        return {key: stored[key] for key in stored.files}
+        with np.load(kept, allow_pickle=True) as stored:
+            if "sources" in stored.files and str(stored["sources"]) == sources:
+                print(f"seat encodings from cache {kept.name}", flush=True)
+                return {key: stored[key] for key in stored.files if key != "sources"}
     started = time.time()
     raw = np.load(settings.processed_dir / stream, allow_pickle=True)
     data = {key: raw[key] for key in raw.files}
@@ -54,7 +56,10 @@ def seat_matrix(settings: Settings, stream: str = "stream.npz", cache: bool = Tr
         champions=int(len(data["champions"])),
         span=int(data["kind"].shape[1]),
     ).to(device)
-    model.load_state_dict(torch.load(settings.model_dir / "match_walk.pt", map_location=device))
+    saved = load_walk(settings.model_dir / WALK_FILE, device)
+    model.load_state_dict(saved["state_dict"])
+    if not saved["use_lead"]:
+        data["lead"] = np.zeros_like(data["lead"])
     model.eval()
     blocks = []
     with torch.no_grad():
@@ -69,9 +74,11 @@ def seat_matrix(settings: Settings, stream: str = "stream.npz", cache: bool = Tr
         "encoding": np.concatenate(blocks),
         "columns": np.array([f"walk_{index}" for index in range(blocks[0].shape[-1])]),
     }
+    if saved["train_match_ids"] is not None:
+        built["train_match_ids"] = np.array([str(name) for name in saved["train_match_ids"]])
     print(f"encoded {len(built['match_id']):,} matches in {time.time() - started:.0f}s", flush=True)
     if cache:
-        np.savez(kept, **built)
+        np.savez(kept, sources=np.array(sources), **built)
     return built
 
 
@@ -426,6 +433,9 @@ def _basis(settings: Settings, stream: str, seed: int, source: str) -> dict:
     raw = gold.to_numpy(dtype=float)[keep]
     order = np.random.default_rng(seed).permutation(len(raw))
     cut = int(len(raw) * (1.0 - HOLDOUT))
+    if "train_match_ids" in seats:
+        seen = np.isin(seats["match_id"][keep].astype(str), seats["train_match_ids"])
+        order, cut = np.concatenate([order[seen[order]], order[~seen[order]]]), int(seen.sum())
     if source == "style":
         reduced, centre, spread = standardised(settings.processed_dir / BASIS, seats.pop("encoding"), keep, order[:cut])
     else:

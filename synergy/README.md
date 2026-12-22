@@ -18,8 +18,7 @@ pairing adds.
 
 ## The corpus filter
 
-`qualifying_matches` drops any match with fewer than two ranked participants or an average below
-`CORPUS_MIN_AVERAGE_LP` (Master 0 LP, 2800), and any match whose patch falls outside `CRAWL_SEASON`.
+`qualifying_matches` drops any match with an average below `CORPUS_MIN_AVERAGE_LP` (Master 0 LP, 2800), and any match whose patch falls outside `CRAWL_SEASON`.
 The season rule is decided on the patch string and stays on even when the rank floor cannot decide.
 Games below the floor stay on disk and remain queryable, they simply never reach `participations`.
 That is how sub-Master players can be evaluated without entering the corpus.

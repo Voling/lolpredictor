@@ -1,6 +1,7 @@
 import gzip
 import json
 
+import numpy as np
 import pytest
 
 from synergy.api.accounts import LocalTable, NotFound
@@ -369,3 +370,35 @@ def test_an_encoder_that_needs_the_champion_and_role_is_refused(tmp_path):
 
     # then
     assert "identity conditioning" in str(refused.value)
+
+
+def test_an_encoder_saved_with_its_champion_names_reads_the_champion_that_was_played(tmp_path, monkeypatch):
+    # given
+    torch = pytest.importorskip("torch")
+    from synergy.deep import sequences
+    from synergy.deep.model import TimelineEncoder
+    from synergy.evaluate import embedding_rows
+    from synergy.features.regions import REGIONS
+
+    torch.manual_seed(0)
+    config = {"identity_conditioning": True, "minutes": 3, "numeric": 2, "dim": 128, "embed_dim": 8, "layers": 1, "champion_names": ["", "Garen", "Ahri"], "position_names": ["", "TOP"]}
+    encoder = TimelineEncoder(
+        regions=len(REGIONS), event_regions=sequences.NO_EVENT_REGION + 1, numeric=2, minutes=3, champions=3, roles=2, dim=128, embed_dim=8, layers=1, identity_conditioning=True
+    )
+    torch.save({"config": config, "state_dict": encoder.state_dict(), "numeric_mean": np.zeros(2), "numeric_std": np.ones(2)}, tmp_path / "encoder.pt")
+
+    def played(champion):
+        row = {
+            "puuid": "p", "champion": champion, "position": "TOP", "numeric": np.ones((3, 2)), "mask": np.ones(3, dtype=bool),
+            "regions": np.ones(3, dtype=int), "event_regions": np.ones(3, dtype=int),
+        }
+        monkeypatch.setattr(sequences, "encode_match", lambda *args: [row])
+        monkeypatch.setattr("synergy.evaluate.DIMS", 8)
+        return embedding_rows([({}, {})] * 5, "p", tmp_path / "encoder.pt", {"centre": np.zeros(8), "basis": np.eye(8)})
+
+    # when
+    garen, ahri = played("Garen"), played("Ahri")
+
+    # then
+    values = [column for column in garen.columns if column not in ("puuid", "position")]
+    assert len(garen) == 1 and not np.allclose(garen[values].to_numpy(dtype=float), ahri[values].to_numpy(dtype=float))

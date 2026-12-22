@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 
 from synergy.config import Settings
-from synergy.ml.gold import assemble_states, objective_prices
+from synergy.ingest.store import Store
+from synergy.ml.gold import assemble_states, objective_prices, store_states
 from synergy.ml.serving import target_minute
 
 
@@ -67,3 +68,37 @@ def test_served_artifacts_name_their_target_minute():
 
     # then
     assert found == [20, 25, 15]
+
+
+def test_a_tower_the_minions_took_still_counts_for_the_side_that_gained_it(tmp_path, fresh_database_url):
+    # given
+    settings = Settings(data_dir=tmp_path, database_url=fresh_database_url)
+    settings.ensure_dirs()
+    created = "2026-03-01T00:00:00Z"
+    names = [f"p{seat}" for seat in range(10)]
+    store = Store(settings)
+    with store.conn.cursor() as cursor:
+        cursor.execute("INSERT INTO matches (match_id, game_creation) VALUES ('m', %s)", (created,))
+        for seat, name in enumerate(names):
+            cursor.execute("INSERT INTO players (puuid) VALUES (%s) ON CONFLICT DO NOTHING", (name,))
+            cursor.execute("INSERT INTO participations (match_id, puuid, team_id, win) VALUES ('m', %s, %s, %s)", (name, 100 if seat < 5 else 200, seat < 5))
+            for minute in (0, 1, 2):
+                cursor.execute(
+                    "INSERT INTO frames (match_id, game_creation, puuid, minute, total_gold, xp, minions, jungle_minions) VALUES ('m', %s, %s, %s, 500, 0, 0, 0)",
+                    (created, name, minute),
+                )
+        events = (("BUILDING_KILL", None, 981, 10441), ("BUILDING_KILL", None, 13866, 4505), ("BUILDING_KILL", None, 11134, 11207), ("CHAMPION_KILL", None, 7000, 7000))
+        for index, (kind, actor, x, y) in enumerate(events):
+            cursor.execute(
+                "INSERT INTO events (match_id, game_creation, event_index, minute, type, actor, x, y) VALUES ('m', %s, %s, 1, %s, %s, %s, %s)",
+                (created, index, kind, actor, x, y),
+            )
+    store.conn.commit()
+    store.close()
+
+    # when
+    states = store_states(settings, 2).set_index(["team_id", "minute"])
+
+    # then
+    assert states.loc[(100, 2), "turret_diff"] == 1.0 and states.loc[(200, 2), "turret_diff"] == -1.0
+    assert states.loc[(100, 0), "turret_diff"] == 0.0 and states.loc[(100, 2), "kill_diff"] == 0.0

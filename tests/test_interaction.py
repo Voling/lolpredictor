@@ -201,3 +201,28 @@ def test_the_basis_holds_out_matches_the_fit_never_saw_and_scales_on_the_fit_alo
     assert not {4, 7} & set(kept)
     assert np.allclose(basis["raw"], gold.reindex(basis["match_id"]).to_numpy())
     assert np.allclose(basis["centre"], again["centre"]) and np.allclose(basis["spread"], again["spread"])
+
+
+def test_the_walk_basis_never_tests_on_a_match_the_walk_was_trained_on(monkeypatch, tmp_path):
+    # given
+    matches = 20
+    match_id = np.array([f"m{row}" for row in range(matches)], dtype=object)
+    trained = np.array([f"m{row}" for row in range(12)])
+    seats = {
+        "match_id": match_id,
+        "seat_puuid": np.array([[f"p{row}_{seat}" for seat in range(10)] for row in range(matches)], dtype=object),
+        "seat_side": np.array([[1, 0] * 5] * matches),
+        "columns": ["x"],
+        "encoding": np.random.default_rng(1).normal(size=(matches, 10, 1)),
+        "train_match_ids": trained,
+    }
+    monkeypatch.setattr(interaction, "seat_matrix", lambda *args: seats)
+    monkeypatch.setattr(interaction, "seat_positions", lambda *args: np.array([["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"] * 2] * matches, dtype=object))
+    monkeypatch.setattr(interaction, "team_advantage", lambda settings: pd.Series(np.arange(matches, dtype=float), index=match_id))
+
+    # when
+    basis = interaction._basis(Settings(data_dir=tmp_path), "stream.npz", 0, "walk")
+
+    # then
+    assert set(basis["match_id"][basis["fit"]]) == set(trained)
+    assert set(basis["match_id"][basis["test"]]) == set(match_id) - set(trained)

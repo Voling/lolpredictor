@@ -160,30 +160,19 @@ def movement_rows(settings: Settings, match_ids: list[str], puuid: str, world: d
 def embedding_rows(games: list[tuple[dict, dict]], puuid: str, encoder_path: Path, basis: dict) -> pd.DataFrame:
     import torch
 
-    from .deep.model import TimelineEncoder
+    from .deep.model import saved_encoder, saved_indices
     from .deep.sequences import NO_EVENT_REGION, encode_match
     from .deep.train import infer
     from .features.regions import REGIONS
 
     saved = torch.load(encoder_path, map_location="cpu", weights_only=False)
-    config, state = saved["config"], saved["state_dict"]
-    if config.get("identity_conditioning", False):
-        raise ValueError("the timeline encoder was trained with identity conditioning, which the evaluator can't apply")
+    config = saved["config"]
+    if config.get("identity_conditioning", False) and not (config.get("champion_names") and config.get("position_names")):
+        raise ValueError("the timeline encoder was trained with identity conditioning, which the evaluator can't apply without its champion names")
     rows = [row for match, window in games for row in encode_match(match, window, int(config["minutes"])) if row["puuid"] == puuid]
     if not rows:
         return pd.DataFrame(columns=[*KEY, *EMBED_COLUMNS])
-    encoder = TimelineEncoder(
-        regions=len(REGIONS),
-        event_regions=NO_EVENT_REGION + 1,
-        numeric=int(config["numeric"]),
-        minutes=int(config["minutes"]),
-        champions=int(state["champion_embedding.weight"].shape[0]),
-        roles=int(state["role_embedding.weight"].shape[0]),
-        dim=int(config["dim"]),
-        embed_dim=int(config["embed_dim"]),
-        layers=int(config["layers"]),
-    )
-    encoder.load_state_dict(state)
+    encoder = saved_encoder(saved, len(REGIONS), NO_EVENT_REGION + 1)
     numeric = torch.from_numpy(np.stack([row["numeric"] for row in rows])).float()
     mask = torch.from_numpy(np.stack([row["mask"] for row in rows]))
     numeric = ((numeric - torch.from_numpy(saved["numeric_mean"]).float()) / torch.from_numpy(saved["numeric_std"]).float()) * mask[..., None]
@@ -194,8 +183,8 @@ def embedding_rows(games: list[tuple[dict, dict]], puuid: str, encoder_path: Pat
             torch.from_numpy(np.stack([row["event_regions"] for row in rows]).astype(np.int64)),
             numeric,
             mask,
-            torch.zeros(len(rows), dtype=torch.int64),
-            torch.zeros(len(rows), dtype=torch.int64),
+            saved_indices(saved, "champion_names", [row["champion"] for row in rows]),
+            saved_indices(saved, "position_names", [row["position"] for row in rows]),
             "cpu",
         )
     frame = pd.DataFrame(embeddings, columns=[f"e{index}" for index in range(DIMS)])

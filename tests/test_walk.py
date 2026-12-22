@@ -126,3 +126,35 @@ def test_the_walk_picks_its_epoch_on_validation_matches_and_scores_the_held_out_
     assert all(seen == held_out for seen in looked[2:])
     assert saved["use_lead"] is False
     assert "at 20" in json.loads((settings.model_dir / "walk_report.json").read_text(encoding="utf-8"))["target"]
+
+
+def _streamed(settings, use_lead):
+    data = _batch()
+    data |= {
+        "kinds": np.arange(21), "regions": np.arange(19), "champions": np.arange(5),
+        "match_id": np.array(["m0", "m1"]), "seat_puuid": np.array([[f"p{row}_{seat}" for seat in range(10)] for row in range(2)]),
+    }
+    np.savez(settings.processed_dir / "stream.npz", **data)
+    torch.manual_seed(3)
+    model = MatchWalk(kinds=21, regions=19, champions=5, span=8)
+    torch.save({"state_dict": model.state_dict(), "use_lead": use_lead, "train_match_ids": ["m0"]}, settings.model_dir / WALK_FILE)
+
+
+def test_seat_encodings_follow_how_the_walk_was_trained_and_are_rebuilt_when_it_changes(tmp_path):
+    # given
+    from synergy.ml.interaction import seat_matrix
+
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    _streamed(settings, True)
+
+    # when
+    with_lead = seat_matrix(settings)
+    kept = seat_matrix(settings)
+    _streamed(settings, False)
+    without = seat_matrix(settings)
+
+    # then
+    assert with_lead["train_match_ids"].tolist() == ["m0"] == without["train_match_ids"].tolist()
+    assert np.array_equal(with_lead["encoding"], kept["encoding"])
+    assert not np.allclose(with_lead["encoding"], without["encoding"])

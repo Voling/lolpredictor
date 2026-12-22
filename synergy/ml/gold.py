@@ -22,6 +22,11 @@ STATE_SAMPLE = 40000
 MINUTE_SCALE = 15.0
 OBJECTIVES = {"DRAGON": "dragon_diff", "HORDE": "grub_diff", "RIFTHERALD": "herald_diff"}
 EVENT_FIELDS = {"CHAMPION_KILL": "kill_diff", "TURRET_PLATE_DESTROYED": "plate_diff", "BUILDING_KILL": "turret_diff"}
+MIDLINE_SUM = 14850
+EVENT_TEAM = (
+    "COALESCE(p.team_id, CASE WHEN e.type = 'ELITE_MONSTER_KILL' THEN e.killer_team_id"
+    f" WHEN e.type IN ('BUILDING_KILL', 'TURRET_PLATE_DESTROYED') THEN CASE WHEN e.x + e.y < {MIDLINE_SUM} THEN 200 ELSE 100 END END)"
+)
 LAST_FRAME = "(SELECT match_id, max(minute) AS last FROM frames GROUP BY match_id)"
 
 
@@ -220,10 +225,10 @@ def store_states(settings: Settings, minute: int | None = None, sample: int = ST
             )
             frames = pd.DataFrame(cursor.fetchall())
             cursor.execute(
-                "SELECT e.match_id, p.team_id, e.minute, e.type, e.monster_type, COUNT(*) AS n"
-                " FROM events e JOIN participations p ON p.match_id = e.match_id AND p.puuid = e.actor"
+                f"SELECT e.match_id, {EVENT_TEAM} AS team_id, e.minute, e.type, e.monster_type, COUNT(*) AS n"
+                " FROM events e LEFT JOIN participations p ON p.match_id = e.match_id AND p.puuid = e.actor"
                 " WHERE e.minute <= %s AND e.type = ANY(%s)"
-                f" AND e.match_id IN {chosen} GROUP BY 1, 2, 3, 4, 5",
+                f" AND {EVENT_TEAM} IN (100, 200) AND e.match_id IN {chosen} GROUP BY 1, 2, 3, 4, 5",
                 (minute, ["CHAMPION_KILL", "TURRET_PLATE_DESTROYED", "BUILDING_KILL", "ELITE_MONSTER_KILL"], *params),
             )
             events = pd.DataFrame(cursor.fetchall(), columns=["match_id", "team_id", "minute", "type", "monster_type", "n"])
