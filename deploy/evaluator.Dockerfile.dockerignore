@@ -1,4 +1,5 @@
 **
 !requirements-evaluate.txt
+!requirements-torch.txt
 !synergy/**
 **/__pycache__
