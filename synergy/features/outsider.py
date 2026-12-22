@@ -17,33 +17,50 @@ from .wave import wave_rows
 GRID = np.linspace(0.0, 1.0, 201)
 NAMESPACE = "outsider"
 QUANTILES = "quantiles"
+ENTRY = "player_averages"
 
 
 def corpus_quantiles(settings: Settings | None = None, refresh: bool = False) -> dict:
     settings = settings or get_settings()
     cache = get_cache(settings)
     if not refresh:
-        cached = cache.get(QUANTILES, "participations")
+        cached = cache.get(QUANTILES, ENTRY)
         if cached:
             return cached
     frame = pd.read_parquet(settings.processed_dir / "participations.parquet")
     columns = feature_columns(frame)
-    payload = {"columns": columns, "rows": int(len(frame)), "grid": GRID.tolist(), "values": {}}
-    for column in columns:
-        values = frame[column].to_numpy(dtype=float)
-        values = values[~np.isnan(values)]
-        if len(values) == 0:
-            continue
-        payload["values"][column] = np.quantile(values, GRID).tolist()
-    cache.set(QUANTILES, "participations", payload)
+    grouped = frame.groupby(["position", "puuid"])
+    averages, played = grouped[columns].mean(), grouped.size() >= settings.min_profile_games
+    averages = averages[played] if played.any() else averages
+    payload = {"columns": columns, "rows": int(len(frame)), "players": int(len(averages)), "grid": GRID.tolist(), "values": {}}
+    for position, block in averages.groupby(level="position"):
+        for column in columns:
+            values = block[column].dropna().to_numpy(dtype=float)
+            if len(values):
+                payload["values"].setdefault(str(position), {})[column] = np.quantile(values, GRID).tolist()
+    cache.set(QUANTILES, ENTRY, payload)
     return payload
 
 
-def percentile(payload: dict, column: str, value: float) -> float | None:
-    table = payload["values"].get(column)
+def percentile(payload: dict, position: str, column: str, value: float) -> float | None:
+    table = payload["values"].get(position, {}).get(column)
     if table is None:
         return None
+    first, last = np.searchsorted(table, value, side="left"), np.searchsorted(table, value, side="right")
+    if last > first:
+        return float((payload["grid"][first] + payload["grid"][last - 1]) * 50.0)
     return float(np.interp(value, table, payload["grid"]) * 100.0)
+
+
+def average_percentile(payload: dict, games: pd.DataFrame, column: str) -> float | None:
+    ranks, weights = [], []
+    for position, rows in games.groupby("position"):
+        values = rows[column].dropna()
+        rank = percentile(payload, str(position), column, float(values.mean())) if len(values) else None
+        if rank is not None:
+            ranks.append(rank)
+            weights.append(len(values))
+    return float(np.average(ranks, weights=weights)) if ranks else None
 
 
 def _puuids(store: Store, name: str, tag: str) -> set[str]:
@@ -112,7 +129,7 @@ def outsider_profile(
 ) -> dict:
     settings = settings or get_settings()
     cache = get_cache(settings)
-    key = riot_id.lower()
+    key = f"{ENTRY}:{riot_id.lower()}"
     if not refresh:
         cached = cache.get(NAMESPACE, key)
         if cached:
@@ -136,18 +153,16 @@ def outsider_profile(
         if column not in frame.columns:
             continue
         value = float(frame[column].mean())
-        if value != value:
+        rank = average_percentile(quantiles, frame, column)
+        if value != value or rank is None:
             continue
-        features[column] = {
-            "value": round(value, 4),
-            "percentile": round(percentile(quantiles, column, value) or 0.0, 1),
-        }
+        features[column] = {"value": round(value, 4), "percentile": round(rank, 1)}
     payload = {
         "riot_id": riot_id,
         "games": int(len(frame)),
         "matches": sorted(frame["match_id"].unique().tolist()),
         "sides": {row.match_id: int(row.team_id) for row in frame.itertuples()},
-        "compared_against": quantiles["rows"],
+        "compared_against": quantiles["players"],
         "features": features,
     }
     cache.set(NAMESPACE, key, payload)

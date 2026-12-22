@@ -128,6 +128,19 @@ class ParsedTimeline:
         ids.discard(0)
         return ids
 
+    def credited_team(self, event: dict, actor: int) -> int:
+        if actor and actor in self.teams:
+            return self.teams[actor]
+        named = int(event.get("killerTeamId", 0) or 0)
+        if named in (100, 200):
+            return named
+        if event.get("type") == "CHAMPION_KILL":
+            loser = self.teams.get(int(event.get("victimId", 0)), 0)
+        elif event.get("type") in ("BUILDING_KILL", "TURRET_PLATE_DESTROYED"):
+            loser = int(event.get("teamId", 0) or 0)
+        else:
+            loser = 0
+        return {100: 200, 200: 100}.get(loser, 0)
 
     @property
     def deaths(self) -> dict[int, list[tuple[float, float]]]:

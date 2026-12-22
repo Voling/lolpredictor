@@ -4,7 +4,7 @@ import pyarrow.parquet as pq
 
 from ..config import Settings, get_settings
 from .objectives import SIDES as OBJECTIVE_SIDES
-from .cells import SeatIndex, buffer, combine_shares, dense_counts, evidence_shares, fit_cells, moment_kappa, split_columns, write_cells
+from .cells import SeatIndex, buffer, combine_shares, dense_counts, evidence_shares, exposure_kappas, fit_cells, split_columns, write_cells
 from .fits import REACTION_FITS, reaction_sources, save_cells
 
 STATES = [f"{band}_{gold}" for band in ("early", "late") for gold in ("behind", "even", "ahead")]
@@ -71,13 +71,13 @@ def _responses(settings: Settings):
         yield piece[(piece["is_actor"] == 0) & (piece["is_victim"] == 0) & piece["trigger"].isin(TRIGGERS)]
 
 
-def _band_codes(values: np.ndarray, bands) -> np.ndarray:
-    return np.searchsorted([edge for edge, _ in bands], values, side="right").clip(max=len(bands) - 1)
+def _band_codes(values: np.ndarray, bands, side: str = "right") -> np.ndarray:
+    return np.searchsorted([edge for edge, _ in bands], values, side=side).clip(max=len(bands) - 1)
 
 
-def _band(values: pd.Series, bands) -> pd.Series:
+def _band(values: pd.Series, bands, side: str = "right") -> pd.Series:
     names = [name for _, name in bands]
-    return pd.Series(np.array(names)[_band_codes(values.to_numpy(dtype=float), bands)], index=values.index)
+    return pd.Series(np.array(names)[_band_codes(values.to_numpy(dtype=float), bands, side)], index=values.index)
 
 
 def response_counts(responses: pd.DataFrame) -> pd.DataFrame:
@@ -127,13 +127,7 @@ def ward_counts(wards: pd.DataFrame) -> pd.DataFrame:
 
 
 def ward_kappa(counts: np.ndarray, index: SeatIndex) -> list[float]:
-    kappas = []
-    for step in range(counts.shape[1]):
-        wards = np.asarray(counts[:, step], dtype=float).sum(axis=(1, 2))
-        played = wards > 0
-        per_game = float(wards[played].mean()) if played.any() else 1.0
-        kappas.append(moment_kappa(counts, index, step, by_position=True) * per_game)
-    return kappas
+    return exposure_kappas(counts, index)
 
 
 def jungle_counts(openings: pd.DataFrame) -> pd.DataFrame:
@@ -141,7 +135,7 @@ def jungle_counts(openings: pd.DataFrame) -> pd.DataFrame:
     for situation, column in (("gank", "first_gank_minute"), ("invade", "first_invade_minute")):
         parts.append(pd.DataFrame({
             "match_id": openings["match_id"].to_numpy(), "puuid": openings["puuid"].to_numpy(),
-            "situation": situation, "outcome": _band(openings[column].fillna(np.inf), OPENING_BANDS).to_numpy(), "count": 1.0,
+            "situation": situation, "outcome": _band(openings[column].fillna(np.inf), OPENING_BANDS, side="left").to_numpy(), "count": 1.0,
         }))
     parts.append(pd.DataFrame({
         "match_id": openings["match_id"].to_numpy(), "puuid": openings["puuid"].to_numpy(),

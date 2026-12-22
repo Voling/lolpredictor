@@ -182,13 +182,10 @@ def opportunity_rows(
             )
             rows.append(row)
 
-        for minute in range(1, span + 1):
+        for minute in range(1, span):
             if minute in deaths[pid] or minute >= len(positions):
                 continue
-            before = max(minute - 1, 0)
-            if before >= len(positions):
-                continue
-            if _nearest_turret(*positions[before], enemy_team) > DIVE_REACH:
+            if _nearest_turret(*positions[minute], enemy_team) > DIVE_REACH:
                 continue
             row = covariates(minute)
             row["kind"] = "dive"
@@ -219,10 +216,11 @@ def opportunity_rows(
                 minute + step < len(in_base) and in_base[minute + step]
                 for step in range(1, RECALL_WINDOW + 1)
             )
-            row = covariates(minute)
-            row["kind"] = "greed_punished"
-            row["outcome"] = float(any(step in deaths[pid] for step in (minute + 1, minute + 2)))
-            rows.append(row)
+            if minute < span:
+                row = covariates(minute)
+                row["kind"] = "greed_punished"
+                row["outcome"] = float(any(step in deaths[pid] for step in (minute, minute + 1)))
+                rows.append(row)
 
             neighbour_backs = False
             for other in teams[team]:
@@ -273,7 +271,7 @@ def opportunity_rows(
             row["outcome"] = float(minute in placed)
             rows.append(row)
 
-        for minute in range(1, span + 1):
+        for minute in range(1, span):
             if minute in deaths[pid] or minute >= len(track):
                 continue
             if track[minute] not in ENEMY_JUNGLE and not track[minute].endswith("_ENEMY"):
@@ -286,28 +284,14 @@ def opportunity_rows(
         for event in kills:
             minute = int(float(event.get("timestamp", 0)) // 60000)
             position = event.get("position") or {}
-            if not position or minute > span or minute in deaths[pid]:
+            if not position or minute + 1 >= len(positions) or minute in deaths[pid]:
                 continue
-            if int(event.get("victimId", 0)) == pid or pid in parsed.involved(event):
-                continue
-            before = max(minute - 1, 0)
-            if before >= len(positions):
-                continue
-            reach = math.hypot(
-                positions[before][0] - float(position["x"]), positions[before][1] - float(position["y"])
-            )
-            if reach > 3 * FIGHT_RADIUS:
+            spot = (float(position["x"]), float(position["y"]))
+            if math.dist(positions[minute], spot) > 3 * FIGHT_RADIUS:
                 continue
             row = covariates(minute)
             row["kind"] = "fight_join"
-            row["outcome"] = float(
-                minute < len(positions)
-                and math.hypot(
-                    positions[minute][0] - float(position["x"]),
-                    positions[minute][1] - float(position["y"]),
-                )
-                < FIGHT_RADIUS
-            )
+            row["outcome"] = float(pid in parsed.involved(event) or math.dist(positions[minute + 1], spot) < FIGHT_RADIUS)
             rows.append(row)
     return rows
 

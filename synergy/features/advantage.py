@@ -44,8 +44,8 @@ def state_rows(
             continue
         kind = event.get("type")
         actor = next((int(event[k]) for k in ("killerId", "creatorId") if event.get(k)), 0)
-        team = parsed.teams.get(actor)
-        if team is None:
+        team = parsed.credited_team(event, actor)
+        if team not in running or (kind == "CHAMPION_KILL" and actor not in parsed.teams):
             continue
         if kind == "CHAMPION_KILL":
             field = "kills"

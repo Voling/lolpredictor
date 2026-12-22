@@ -116,3 +116,17 @@ def test_an_objective_chance_takes_its_state_from_when_the_attempt_started():
     assert {row["minute"] for row in rows} == {10.2}
     assert state["p0"] == "early_ahead" and state["p5"] == "early_behind" and state["p1"] == "early_even"
     assert set(objective_counts(pd.DataFrame(rows)).state) == {"early_ahead", "early_behind", "early_even"}
+
+
+def test_only_a_death_at_the_pit_counts_and_a_player_already_dead_had_no_chance():
+    # given
+    dragon = PITS["DRAGON"]
+    take = {"type": "ELITE_MONSTER_KILL", "timestamp": int(8.1 * 60000), "killerId": 1, "killerTeamId": 100, "monsterType": "DRAGON", "position": {"x": dragon[0], "y": dragon[1]}}
+    events = [_kill(7.95, (1500, 13000), killer=6, victim=3), _kill(8.2, (1500, 13000), killer=6, victim=4), _kill(8.0, dragon, killer=6, victim=5), take]
+
+    # when
+    rows = {row["puuid"]: row for row in objective_rows(build_match(), build_timeline(events=events))}
+
+    # then
+    assert "p2" not in rows and len(rows) == 9
+    assert rows["p3"]["o_died"] == 0.0 and rows["p4"]["o_died"] == 1.0
