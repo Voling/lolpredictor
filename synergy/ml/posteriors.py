@@ -24,6 +24,7 @@ ROLES = {"TOP": "top laner", "JUNGLE": "jungler", "MIDDLE": "mid laner", "BOTTOM
 MEASURED_GAMES = 20
 MEASURED_PLAYERS = 100
 STANDARDISE = "standardise.npz"
+LANE_GAMES = "prio_all"
 LANE_GROUPS = {**{f"{own}_{opponent}_{farm}": own for own in BANDS for opponent in OPPONENT for farm in FARMING}, "off_lane": "off_lane", "dead": "dead"}
 LANE_ORDER = [*BANDS, "off_lane", "dead"]
 
@@ -57,10 +58,6 @@ def trusted(fit: dict, step: int) -> bool:
     return fit["prefix"] == "prio" or float(fit["kappa"][step]) >= CLUSTERED
 
 
-def _lane_situation(cell: str) -> str:
-    return "prio_pre_objective" if cell.startswith("prio_pre_objective_") else "prio_all"
-
-
 def expected_mix(fit: dict, step: int, code: int, exposure: dict, chosen: list[str] | None = None) -> tuple[float, np.ndarray | None]:
     key, states = f"{fit['prefix']}_{fit['situations'][step]}", list(fit["states"])
     chosen = states if chosen is None else chosen
@@ -78,15 +75,14 @@ def measured_lanes(pack: dict, position: str, columns: list[str]) -> dict[int, n
         return held[position]
     found = {}
     names = pack.get("exposure_columns") or []
-    if pack.get("exposure") is not None:
+    if pack.get("exposure") is not None and LANE_GAMES in names:
         rows = np.flatnonzero(np.asarray(pack["position"]) == position)
-        for column, cell in enumerate(columns):
-            situation = _lane_situation(cell)
-            if not cell.startswith("prio_") or situation not in names:
-                continue
-            many = rows[np.asarray(pack["exposure"][rows, names.index(situation)], dtype=float) >= MEASURED_GAMES]
-            if len(many) >= MEASURED_PLAYERS:
-                found[column] = np.sort(np.asarray(pack["matrix"][many, column], dtype=float))
+        many = rows[np.asarray(pack["exposure"][rows, names.index(LANE_GAMES)], dtype=float) >= MEASURED_GAMES]
+        if len(many) >= MEASURED_PLAYERS:
+            found = {
+                column: np.sort(np.asarray(pack["matrix"][many, column], dtype=float))
+                for column, cell in enumerate(columns) if cell.startswith("prio_")
+            }
     held[position] = found
     return found
 
@@ -111,7 +107,7 @@ def population_percentiles(z, columns: list[str], position: str, fits: dict, pac
             if mix is None or mix[k] < RARE or trusted(fit, step) is False:
                 continue
             if cell.startswith("prio_"):
-                measured = float((exposure or {}).get(_lane_situation(cell), 0.0) or 0.0) >= MEASURED_GAMES
+                measured = float((exposure or {}).get(LANE_GAMES, 0.0) or 0.0) >= MEASURED_GAMES
                 if column in lanes and measured:
                     out[column] = 100.0 * np.searchsorted(lanes[column], z[column], side="left") / len(lanes[column])
             else:

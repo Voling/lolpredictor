@@ -352,3 +352,21 @@ def test_a_top_reading_is_worded_from_the_same_draws_that_ranked_it():
     assert clear["takeaway"].startswith("After an ally takes a plate from far away, bblskibs usually does not follow, 68%, and moves in")
     assert clear["takeaway"].endswith("more often than the average top laner: 32% against 25%.")
     assert unclear["takeaway"] == "After an ally takes a plate from far away, bblskibs usually does not follow, 68%, like the average top laner."
+
+
+def test_the_minute_before_an_objective_is_measured_by_games_played_not_by_its_own_short_exposure():
+    # given
+    from synergy.ml.posteriors import measured_lanes
+
+    columns = ["prio_pre_objective_deep_own_absent_farm", "prio_all_deep_own_absent_farm", "rsp_kill_ours_far_absent"]
+    exposure = np.stack([np.full(200, 60.0), np.full(200, 60.0 * 0.13)], axis=1)
+    pack = {
+        "position": np.array(["TOP"] * 200), "matrix": np.zeros((200, 3), dtype=np.float32),
+        "exposure": exposure, "exposure_columns": ["prio_all", "prio_pre_objective"],
+    }
+
+    # when
+    lanes = measured_lanes(pack, "TOP", columns)
+
+    # then
+    assert set(lanes) == {0, 1}

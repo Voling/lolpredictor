@@ -1,8 +1,9 @@
 import numpy as np
 import pandas as pd
+import pytest
 import pyarrow.parquet as pq
 
-from synergy.features.cells import FALLBACK_KAPPA, KAPPA_FLOOR, SeatIndex, buffer, cells_frame, dense_counts, evidence_shares, fit_cells, moment_kappa, write_cells
+from synergy.features.cells import KAPPA_CEILING, KAPPA_FLOOR, SeatIndex, buffer, cells_frame, dense_counts, evidence_shares, exposure_kappas, fit_cells, moment_kappa, write_cells
 
 
 def _cells(counts, seats, situations, outcomes, prefix, scale=1.0):
@@ -223,7 +224,7 @@ def test_the_moment_concentration_inside_each_position_ignores_a_gap_between_pos
 
     # then
     assert pooled == KAPPA_FLOOR
-    assert inside == FALLBACK_KAPPA
+    assert inside == KAPPA_CEILING
 
 
 def test_a_fixed_concentration_per_situation_is_used_as_given():
@@ -273,3 +274,27 @@ def test_a_split_reading_measures_the_gap_over_only_the_chances_in_its_group_of_
     assert np.allclose(block.loc[("g1", "a"), ["rg_behind_s_go", "rg_behind_s_stay"]].to_numpy(dtype=float), (np.array([1.0, 3.0]) - 4.0 * late_behind) / (4.0 + 4.0))
     assert np.allclose(block.loc[("g1", "a"), ["rg_ahead_s_go", "rg_ahead_s_stay"]].to_numpy(dtype=float), (np.array([2.0, 2.0]) - 4.0 * early_ahead) / (4.0 + 4.0))
     assert np.allclose(block.loc[("h1", "b"), fit.columns[-4:]].to_numpy(dtype=float), 0.0)
+
+
+def test_shrinkage_in_games_is_turned_into_the_units_a_played_game_is_counted_in():
+    # given
+    rng = np.random.default_rng(0)
+    seats = pd.DataFrame([
+        {"match_id": f"m{player}_{game}", "puuid": f"p{player}", "position": "TOP" if player % 2 else "MIDDLE"} for player in range(80) for game in range(6)
+    ])
+    index = SeatIndex(seats)
+    lean = rng.beta(4.0, 4.0, 80)
+    counts = np.zeros((len(index), 2, 2))
+    for row in range(len(index)):
+        took = rng.binomial(20, lean[row // 6])
+        counts[row, 0] = [took * 3.0, (20 - took) * 3.0]
+        if row % 2:
+            counts[row, 1] = [took, 20 - took]
+
+    # when
+    kappas = exposure_kappas(counts, index, unit=6.0)
+
+    # then
+    games = [moment_kappa(counts, index, step, by_position=True) for step in range(2)]
+    assert kappas[0] == pytest.approx(games[0] * 10.0) and kappas[0] > 2 * games[0]
+    assert kappas[1] == pytest.approx(games[1] * 20.0 / 6.0)

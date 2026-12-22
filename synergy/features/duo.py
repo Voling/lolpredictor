@@ -72,7 +72,7 @@ def fit_duo_effect(
     lp_weight, duo_weight = float(model.coef_[0][0]), float(model.coef_[0][1])
     predicted = model.predict_proba(design)[:, 1]
     variance = predicted * (1.0 - predicted)
-    information = float((design["duo_edge"] ** 2 * variance).sum())
+    information = float((design["duo_edge"] ** 2 * variance).sum()) / 2.0
     standard_error = float(np.sqrt(1.0 / information)) if information > 0 else float("inf")
     penalty = float(
         (sides.loc[sides["duo"] > 0, "enemy_lp"] - sides.loc[sides["duo"] > 0, "lp"]).mean()

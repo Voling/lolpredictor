@@ -130,3 +130,22 @@ def test_the_noise_feature_never_dominates_the_top_axis(corpus, settings):
 
 def test_traits_decline_on_a_corpus_too_small_to_fit(settings):
     assert fit_traits(build_corpus(matches=10), COLUMNS, settings) == {}
+
+
+def test_duo_sigma_counts_each_match_once_though_both_sides_are_rows(settings):
+    # given
+    rng = np.random.default_rng(3)
+    rows = []
+    for match in range(600):
+        others = [f"q{index}" for index in rng.choice(600, 8, replace=False)]
+        blue = int(rng.random() < 0.65)
+        for slot, puuid in enumerate(["dA", "dB", *others]):
+            rows.append({"match_id": f"M{match}", "team_id": 100 if slot < 5 else 200, "puuid": puuid, "win": int((slot < 5) == bool(blue)), "lp_value": 2800.0})
+
+    # when
+    out = fit_duo_effect(pd.DataFrame(rows), min_together=5, settings=settings)
+
+    # then
+    chance = 1.0 / (1.0 + np.exp(-out["duo_weight"]))
+    assert out["team_sides"] == 1200
+    assert out["duo_sigma"] == pytest.approx(out["duo_weight"] * np.sqrt(600 * chance * (1.0 - chance)), abs=0.05)
