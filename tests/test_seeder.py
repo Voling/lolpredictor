@@ -2,12 +2,13 @@ import asyncio
 import json
 
 import httpx
+import psycopg
 import pytest
 
 from synergy.config import get_settings, Settings
-from synergy.ingest.seeder import Seeder
-from synergy.ingest.store import Store
-from synergy.riot.client import NotFound, RiotClient
+from synergy.ingest.seeder import Seeder, refresh_ranks
+from synergy.ingest.store import MAX_ATTEMPTS, Store
+from synergy.riot.client import NotFound, RateLimited, RiotClient
 
 TIERS = {
     "puuid-seed": "DIAMOND",
@@ -115,7 +116,7 @@ def crawl_settings(tmp_path, crawl_database_url):
     with Store(settings) as store:
         with store._tx() as cursor:
             cursor.execute(
-                "TRUNCATE matches, players, participations, frames, events, frontier"
+                "TRUNCATE matches, players, participations, frames, events, frontier, rejected_matches"
                 " RESTART IDENTITY CASCADE"
             )
     return settings
@@ -421,3 +422,327 @@ def test_the_new_name_is_only_reachable_through_the_alias_table(crawl_settings):
                 ("guardnew", "bbbb"),
                 ("guardold", "aaaa"),
             ]
+
+
+class DeepRiot(FakeRiot):
+    def __init__(self, games: int = 40, **match):
+        super().__init__()
+        self.games, self.fields, self.version = games, match, None
+
+    def handler(self, request):
+        path = request.url.path
+        if path.endswith("/ids"):
+            self.calls.append(path)
+            puuid = path.split("/by-puuid/")[1].split("/")[0]
+            return httpx.Response(200, json=[f"NA1_{puuid}_{index}" for index in range(self.games)])
+        if "/matches/NA1_" in path and not path.endswith("/timeline"):
+            self.calls.append(path)
+            match_id = path.rsplit("/", 1)[-1]
+            owner = match_id.split("_")[1]
+            body = make_match(match_id, [owner, *[p for p in self.roster if p != owner][:9]], **self.fields)
+            if self.version:
+                body["info"]["gameVersion"] = self.version
+            return httpx.Response(200, json=body)
+        return super().handler(request)
+
+    def asked(self, part: str) -> list[str]:
+        return [path for path in self.calls if part in path]
+
+
+def _states(settings) -> dict[str, int]:
+    with Store(settings) as store:
+        return store.frontier_counts()
+
+
+def test_a_player_cut_short_by_the_budget_is_finished_by_the_next_run(crawl_settings):
+    # given
+    crawl_settings.max_matches, crawl_settings.matches_per_player, crawl_settings.max_depth = 1000, 40, 0
+    crawl_settings.max_requests, crawl_settings.identify_reserve = 60, 0
+    first, _ = run_crawl(crawl_settings, DeepRiot())
+    with Store(crawl_settings) as store:
+        cut = _frontier(store, "puuid-seed")["state"]
+        crawled_at = store.get_player("puuid-seed")["crawled_at"]
+
+    # when
+    second, counts = run_crawl(crawl_settings, DeepRiot())
+
+    # then
+    assert 0 < first.matches_added < 40
+    assert cut == "pending" and crawled_at is None
+    assert counts["matches"] == 40
+    assert _states(crawl_settings) == {"done": 1}
+
+
+def test_players_left_in_the_queue_are_not_used_up_by_the_tail_of_a_budget(crawl_settings):
+    # given
+    crawl_settings.max_matches, crawl_settings.matches_per_player, crawl_settings.max_players = 1000, 40, 50
+    crawl_settings.max_requests, crawl_settings.identify_reserve = 60, 0
+
+    # when
+    run_crawl(crawl_settings, DeepRiot())
+
+    # then
+    assert set(_states(crawl_settings)) == {"pending"}
+
+
+def test_a_budget_below_the_naming_reserve_still_fetches_matches(crawl_settings):
+    # given
+    crawl_settings.max_requests, crawl_settings.identify_reserve = 150, 200
+
+    # when
+    report, counts = run_crawl(crawl_settings, FakeRiot())
+
+    # then
+    assert report.matches_added >= 1 and counts["matches"] == report.matches_added
+
+
+@pytest.mark.parametrize("broken", ["_record_identities", "ingest_timeline"])
+def test_a_match_whose_save_failed_is_repaired_from_disk_by_the_next_run(crawl_settings, monkeypatch, broken):
+    # given
+    crawl_settings.max_players = 1
+    real = getattr(Store, broken)
+
+    def failing(self, *args):
+        raise psycopg.errors.DiskFull("no space left")
+
+    monkeypatch.setattr(Store, broken, failing)
+    first, before = run_crawl(crawl_settings, FramedRiot())
+    monkeypatch.setattr(Store, broken, real)
+    states, fake = _states(crawl_settings), FramedRiot()
+
+    # when
+    second, after = run_crawl(crawl_settings, fake)
+
+    # then
+    assert len(first.errors) == 1 and states["error"] == 1
+    assert before["timelines"] == 0
+    assert (after["matches"], after["timelines"]) == (1, 1)
+    assert [path for path in fake.calls if "/matches/NA1_" in path and not path.endswith("/timeline")] == []
+    assert second.errors == []
+
+
+class FramedRiot(FakeRiot):
+    def handler(self, request):
+        if request.url.path.endswith("/timeline"):
+            self.calls.append(request.url.path)
+            frame = {"timestamp": 0, "events": [], "participantFrames": {"1": {"participantId": 1, "totalGold": 500}}}
+            info = {"participants": [{"participantId": 1, "puuid": "puuid-seed"}], "frames": [frame]}
+            return httpx.Response(200, json={"metadata": {}, "info": info})
+        return super().handler(request)
+
+
+def test_a_match_file_that_cannot_be_read_is_downloaded_again(crawl_settings):
+    # given
+    crawl_settings.max_players = 1
+    run_crawl(crawl_settings, FramedRiot())
+    path = next(crawl_settings.match_dir.glob("*.json.gz"))
+    path.write_bytes(path.read_bytes()[:40])
+
+    # when
+    report, _ = run_crawl(crawl_settings, FramedRiot())
+
+    # then
+    with Store(crawl_settings) as store:
+        assert store.load_match(store.match_ids()[0])["info"]["queueId"] == 420
+    assert report.errors == []
+
+
+@pytest.mark.parametrize("fields, version", [({}, "3.1.1"), ({"queue": 440}, None), ({"duration": 300}, None)])
+def test_a_rejected_match_is_not_counted_and_never_asked_for_again(crawl_settings, fields, version):
+    # given
+    crawl_settings.max_players, crawl_settings.max_matches, crawl_settings.matches_per_player = 1, 10, 20
+
+    def fake():
+        riot = DeepRiot(games=20, **fields)
+        riot.version = version
+        return riot
+
+    first, again = fake(), fake()
+
+    # when
+    report, counts = run_crawl(crawl_settings, first)
+    run_crawl(crawl_settings, again)
+
+    # then
+    assert (report.matches_added, report.timelines_added, counts["matches"]) == (0, 0, 0)
+    assert len(first.asked("/matches/NA1_")) == 20 and first.asked("/timeline") == []
+    assert again.asked("/matches/NA1_") == []
+
+
+def test_a_match_rejected_for_its_season_is_looked_at_again_when_the_season_changes(crawl_settings):
+    # given
+    crawl_settings.max_players = 1
+
+    def fake():
+        riot = DeepRiot(games=1)
+        riot.version = f"{get_settings().season + 1}.1.1"
+        return riot
+
+    run_crawl(crawl_settings, fake())
+    crawl_settings.season += 1
+
+    # when
+    report, counts = run_crawl(crawl_settings, fake())
+
+    # then
+    assert report.matches_added == 1 and counts["matches"] == 1
+
+
+class DownRiot(FakeRiot):
+    down = "puuid-1"
+
+    def handler(self, request):
+        if "league/v4/entries" in request.url.path and request.url.path.endswith(self.down):
+            self.calls.append(request.url.path)
+            return httpx.Response(503)
+        return super().handler(request)
+
+
+def test_a_player_who_failed_is_tried_once_per_run_and_only_so_many_times(crawl_settings):
+    # given
+    crawl_settings.max_retries, crawl_settings.max_players = 0, 50
+    tries = []
+
+    # when
+    for _ in range(MAX_ATTEMPTS + 2):
+        fake = DownRiot()
+        run_crawl(crawl_settings, fake)
+        tries.append(len([path for path in fake.calls if path.endswith("entries/by-puuid/puuid-1")]))
+
+    # then
+    assert tries == [1] * MAX_ATTEMPTS + [0, 0]
+    with Store(crawl_settings) as store:
+        assert _frontier(store, "puuid-1")["state"] == "error"
+        store.push_frontier("puuid-1", depth=0, priority=1.0, requeue=True)
+    run_crawl(crawl_settings, FakeRiot())
+    with Store(crawl_settings) as store:
+        assert _frontier(store, "puuid-1")["state"] == "done"
+
+
+def test_a_player_out_of_scope_is_rechecked_when_seen_again_a_month_later(crawl_settings):
+    # given
+    with Store(crawl_settings) as store:
+        for puuid in ("recent", "old"):
+            store.push_frontier(puuid, depth=1, priority=1.0)
+            store.mark_frontier(puuid, "out_of_scope")
+        with store._tx() as cursor:
+            cursor.execute("UPDATE frontier SET checked_at = now() - INTERVAL '31 days' WHERE puuid = 'old'")
+
+        # when
+        for puuid in ("recent", "old"):
+            store.push_frontier(puuid, depth=1, priority=1.0)
+
+        # then
+        assert _frontier(store, "recent")["state"] == "out_of_scope"
+        assert _frontier(store, "old")["state"] == "pending"
+
+
+def test_a_finished_player_gives_up_their_place_in_the_queue(crawl_settings):
+    # given
+    with Store(crawl_settings) as store:
+        store.push_frontier("p", depth=0, priority=1e9)
+        store.mark_frontier("p", "done")
+
+        # when
+        store.push_frontier("p", depth=0, priority=5.0, requeue=True)
+
+        # then
+        assert _frontier(store, "p")["priority"] == 5.0
+
+
+class UnrankedRiot(FakeRiot):
+    def handler(self, request):
+        if "league/v4/entries" in request.url.path:
+            self.calls.append(request.url.path)
+            return httpx.Response(200, json=[])
+        return super().handler(request)
+
+
+def test_a_player_who_lost_their_rank_no_longer_counts_as_ranked(crawl_settings):
+    # given
+    fake = UnrankedRiot()
+
+    async def main():
+        with Store(crawl_settings) as store:
+            store.upsert_player("p", tier="MASTER", division="I", league_points=500, lp_value=3300, in_scope=True)
+            async with RiotClient(crawl_settings, transport=httpx.MockTransport(fake.handler)) as client:
+                await Seeder(store, client, crawl_settings)._refresh_rank("p")
+            return store.get_player("p"), store.player_ranks(["p"])
+
+    # when
+    player, ranks = asyncio.run(main())
+
+    # then
+    assert [player[key] for key in ("tier", "division", "league_points", "lp_value")] == [None] * 4
+    assert ranks == {}
+
+
+def test_rank_checks_move_on_to_players_not_looked_at_yet(crawl_settings, monkeypatch):
+    # given
+    crawl_settings.max_requests = 4
+    asked = []
+
+    async def entries(self, puuid):
+        self.request_count += 1
+        asked.append(puuid)
+        return []
+
+    monkeypatch.setattr(RiotClient, "league_entries", entries)
+    with Store(crawl_settings) as store:
+        store.save_match(make_match("NA1_RANKS", [f"puuid-{index}" for index in range(10)]))
+
+    # when
+    asyncio.run(refresh_ranks(crawl_settings))
+    asyncio.run(refresh_ranks(crawl_settings))
+
+    # then
+    assert len(asked) == 8 and len(set(asked)) == 8
+
+
+def test_an_expired_key_ends_the_naming_pass_at_the_first_refusal(crawl_settings):
+    # given
+    class Expired(FakeRiot):
+        def handler(self, request):
+            self.calls.append(request.url.path)
+            return httpx.Response(403)
+
+    fake = Expired()
+
+    async def main():
+        with Store(crawl_settings) as store:
+            store.save_match(make_match("NA1_UNNAMED", [f"puuid-{index}" for index in range(10)]))
+            async with RiotClient(crawl_settings, transport=httpx.MockTransport(fake.handler)) as client:
+                seeder = Seeder(store, client, crawl_settings)
+                crawl_settings.min_profile_games = 1
+                await seeder._identify_pass()
+                return seeder.report
+
+    # when
+    report = asyncio.run(main())
+
+    # then
+    assert len(fake.calls) == 1 and report.players_identified == 0
+
+
+def test_a_rate_limit_that_never_lifts_stops_the_crawl_and_keeps_the_players(crawl_settings, monkeypatch):
+    # given
+    with Store(crawl_settings) as store:
+        store.push_frontier("puuid-1", depth=0, priority=1.0)
+
+    async def limited(self, match_id):
+        raise RateLimited(429, "https://riot")
+
+    monkeypatch.setattr(RiotClient, "match", limited)
+
+    # when
+    fake = FakeRiot()
+    report, _ = run_crawl(crawl_settings, fake)
+    states = _states(crawl_settings)
+    monkeypatch.undo()
+    again, counts = run_crawl(crawl_settings, FakeRiot())
+
+    # then
+    assert len(report.errors) == 1 and "429" in report.errors[0]
+    assert states == {"active": 1, "pending": 1}
+    assert [path for path in fake.calls if "puuid-1" in path] == []
+    assert again.matches_added >= 1 and counts["matches"] == again.matches_added

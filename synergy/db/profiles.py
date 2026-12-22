@@ -54,7 +54,7 @@ totals AS (
 spots AS (
     SELECT puuid, position, COUNT(*) AS n,
            ROW_NUMBER() OVER (PARTITION BY puuid ORDER BY COUNT(*) DESC, position) AS seat
-    FROM played WHERE position IS NOT NULL AND position <> '' GROUP BY puuid, position
+    FROM played WHERE position IS NOT NULL AND position NOT IN ('', 'UNKNOWN') GROUP BY puuid, position
 ),
 picks AS (
     SELECT puuid, champion_name,
@@ -121,6 +121,7 @@ def build_profiles(settings: Settings | None = None) -> dict:
     try:
         with store._tx() as cursor:
             cursor.execute(SCHEMA)
+            cursor.execute("DELETE FROM player_profiles")
             clause, params = batch_filter(settings.corpus_batches)
             cursor.execute(BUILD.replace("{clause}", clause), (*params, TOP_CHAMPIONS))
             written = cursor.rowcount
