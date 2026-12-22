@@ -1,6 +1,10 @@
 import json
+from datetime import datetime, timezone
+from pathlib import Path
 
-from synergy.api.artifacts import fetch_run
+import pytest
+
+from synergy.api.artifacts import current_run, fetch_run
 from synergy.config import Settings
 
 
@@ -88,3 +92,41 @@ def test_a_second_fetch_copies_only_what_changed_and_follows_a_new_run(tmp_path)
     assert again == "20260927-032318" and client.downloads[:1] == ["runs/20260927-032318/models/duo_scores.npz"]
     assert moved == "20261001-000000" and settings.served_run() == moved and (settings.served_model_dir / "style_vectors.npz").exists()
     assert len(client.downloads) == 1 + 9
+
+
+def test_the_local_pointer_says_since_when_the_run_is_published_only_when_the_bucket_does(tmp_path):
+    # given
+    settings = Settings(data_dir=tmp_path, model_store="s3://models")
+    client = _S3(_objects())
+    fetch_run(settings, client)
+    silent = json.loads(settings.pointer_path.read_text())
+    real = client.get_object
+
+    # when
+    client.get_object = lambda **request: {**real(**request), "LastModified": datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc)}
+    run = fetch_run(settings, client)
+
+    # then
+    assert silent == {"run": run} and json.loads(settings.pointer_path.read_text()) == {"run": run, "since": 1790856000.0}
+    assert current_run(client, "models") == run and [path.name for path in settings.pointer_path.parent.iterdir()] == ["current.json"]
+
+
+def test_a_pointer_that_cannot_be_written_whole_leaves_the_old_one(tmp_path, monkeypatch):
+    # given
+    settings = Settings(data_dir=tmp_path, model_store="s3://models")
+    objects = _objects()
+    fetch_run(settings, _S3(objects))
+    objects.update(_objects("20261001-000000"))
+    real = Path.write_text
+
+    def torn(path, text, **options):
+        real(path, text[:5], **options)
+        raise OSError("disk full")
+
+    # when
+    monkeypatch.setattr(Path, "write_text", torn)
+    with pytest.raises(OSError):
+        fetch_run(settings, _S3(objects))
+
+    # then
+    assert settings.served_run() == "20260927-032318"
