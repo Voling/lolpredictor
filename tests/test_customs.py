@@ -2,7 +2,7 @@ import json
 
 import numpy as np
 
-from synergy.api.accounts import LinkError, RateLimited
+from synergy.api.accounts import LinkError, NotFound, RateLimited
 from synergy.api.customs import IDS, MATCHES, SharedCustoms, seats_at, together
 from synergy.ml.serving import DUO_RECORDS, DUO_REPORT, custom_residuals, duo_between, record_between
 
@@ -234,3 +234,31 @@ def test_a_pair_score_passes_shared_customs_through_to_the_record(serving_settin
     # then
     assert asked == [("a", "b")] and found["interaction"]["edge"]["record"]["customs"] == 1
     assert found["interaction"]["edge"]["record"]["games"] == 3 and found["interaction"]["edge"]["record"]["gold"] > 0.0
+
+
+def test_a_custom_riot_will_never_send_is_skipped_for_six_hours_and_the_older_ones_still_count():
+    # given
+    now = {"t": START}
+    riot = _Riot({ME: ["NA1_9", "NA1_2"], FRIEND: ["NA1_9", "NA1_2"]}, {"NA1_2": _match("NA1_2"), "NA1_9": _match("NA1_9")}, {"NA1_2": _timeline()})
+    real = riot.timeline
+
+    def timeline(match_id):
+        if match_id not in riot.timelines:
+            riot.calls.append(("timeline", match_id))
+            raise NotFound("Riot doesn't know that Riot ID. Check the name and tag.")
+        return real(match_id)
+
+    riot.timeline = timeline
+    customs = _customs(riot, clock=lambda: now["t"])
+
+    # when
+    first = customs.between(ME, FRIEND)
+    again = customs.between(ME, FRIEND)
+    asked = riot.calls.count(("timeline", "NA1_9"))
+    riot.timelines["NA1_9"] = _timeline()
+    now["t"] += 7 * 3600
+    later, _ = customs.between(ME, FRIEND)
+
+    # then
+    assert first == again and first[1] is True and [game["match_id"] for game in first[0]] == ["NA1_2"] and asked == 1
+    assert [game["match_id"] for game in later] == ["NA1_9", "NA1_2"]

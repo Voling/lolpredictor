@@ -234,3 +234,12 @@ def test_a_summary_never_carries_a_missing_name_as_a_number(service):
 
     # then
     assert summary["main_champion"] is None and summary["division"] is None and summary["tier"] is None
+
+
+def test_a_friend_whose_name_cannot_be_read_gets_the_reason_instead_of_an_error(service, caplog):
+    # when
+    found = service.friends("Alpha#NA1", ["a#b#c", "Beta#NA1"])
+
+    # then
+    notes = {row["riot_id"]: row.get("note") for row in found["friends"]}
+    assert "name#tag" in notes["a#b#c"] and not caplog.records

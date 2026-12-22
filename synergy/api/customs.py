@@ -1,7 +1,7 @@
 import json
 import time
 
-from .accounts import LinkError
+from .accounts import LinkError, RiotRefused
 
 IDS = "customs#ids"
 MATCHES = "customs#match"
@@ -89,16 +89,19 @@ class SharedCustoms:
         return ids
 
     def _seats(self, match_id: str) -> list[list]:
-        found = self.table.get(MATCHES, match_id)
-        if found:
+        found, now = self.table.get(MATCHES, match_id), int(self.clock())
+        if found and int(found.get("expires", 0)) > now:
             return json.loads(found["seats"])
         if self.riot is None:
             raise Unavailable()
+        kept = MATCH_SECONDS
         try:
             match = self.riot.match(match_id)
             usable = (match.get("info") or {}).get("gameType") == CUSTOM_GAME and len((match.get("info") or {}).get("participants") or []) == PLAYERS
             seats = seats_at(match, self.riot.timeline(match_id), self.minute) if usable else []
+        except RiotRefused:
+            seats, kept = [], LIST_SECONDS
         except LinkError as exc:
             raise Unavailable() from exc
-        self.table.put(MATCHES, match_id, {"seats": json.dumps(seats), "expires": int(self.clock()) + MATCH_SECONDS})
+        self.table.put(MATCHES, match_id, {"seats": json.dumps(seats), "expires": now + kept})
         return seats

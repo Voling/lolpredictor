@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .api.accounts import DAY, DynamoTable, LinkError, NotFound, RateLimited, RiotRefused
 from .api.artifacts import bucket_of, current_run
-from .api.downloads import JOBS, LONGEST_WAIT, NO_GAMES, NONE_FETCHED, RANKED, GameStore, NoGames, backoff
+from .api.downloads import JOBS, LONGEST_WAIT, LOST_SHARE, NO_GAMES, NONE_FETCHED, RANKED, GameStore, NoGames, backoff
 from .api.evaluate import EVAL, GAMES, GIB, NAMES, PLAYER, READY, REQUESTED, RUNNING, SYSTEM, SYSTEM_PROBLEM, Progress, Superseded, fail_evaluation, name_key, queued_state, since, store_size, unchanged
 from .api.limiter import patiently, riot_client
 from .config import Settings, get_settings
@@ -32,7 +32,7 @@ def fetch_games(riot, store: GameStore, table, puuid: str, progress, store_full=
         match_ids, missing = patiently(lambda: riot.match_ids(puuid, RANKED, GAMES), pause), set()
     if not match_ids:
         raise NoGames(NO_GAMES)
-    games = []
+    games, lost = [], 0
     for number, match_id in enumerate(match_ids, start=1):
         if match_id not in missing:
             found = store.read(match_id)
@@ -40,11 +40,21 @@ def fetch_games(riot, store: GameStore, table, puuid: str, progress, store_full=
                 if store_full():
                     logger.warning("the game store is full, stopping at %s games", len(games))
                     break
-                found = _fetched(riot, store, match_id, pause)
+                try:
+                    found = _fetched(riot, store, match_id, pause)
+                except RateLimited:
+                    raise
+                except LinkError:
+                    lost += 1
+                    if lost > max(1, len(match_ids) // LOST_SHARE):
+                        raise
+                    logger.warning("lost %s for now, %s of %s", match_id, lost, len(match_ids))
             if found is not None:
                 games.append((match_id, found["match"], found["timeline"]))
         if not job:
             progress("fetching", number, len(match_ids))
+    if not games and lost:
+        raise LinkError("Riot could not be reached for any of the games")
     if not games:
         raise NoGames(NONE_FETCHED)
     return games
@@ -53,9 +63,7 @@ def fetch_games(riot, store: GameStore, table, puuid: str, progress, store_full=
 def _fetched(riot, store: GameStore, match_id: str, pause) -> dict | None:
     try:
         match, timeline = patiently(lambda: riot.game(match_id), pause)
-    except RateLimited:
-        raise
-    except LinkError as problem:
+    except RiotRefused as problem:
         logger.warning("skipping %s: %s", match_id, problem)
         return None
     store.write(match_id, match, timeline)

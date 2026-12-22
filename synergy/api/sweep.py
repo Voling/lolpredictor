@@ -3,7 +3,7 @@ import logging
 import time
 
 from .accounts import DAY
-from .evaluate import EVAL, JOBS, KEEP_DAYS, REQUESTED, RUNNING, SYSTEM, SYSTEM_PROBLEM, fail_evaluation, queued_state, since, unchanged
+from .evaluate import EVAL, JOBS, KEEP_DAYS, READY, SYSTEM, SYSTEM_PROBLEM, WAITING, fail_evaluation, queued_state, since, unchanged
 
 logger = logging.getLogger(__name__)
 DEAD_QUEUES = ("history", "downloads", "evaluate")
@@ -19,7 +19,7 @@ def _current_job(table, puuid: str, state: dict) -> dict:
 def sweep(table, request, settings, clock=time.time) -> dict:
     now, tally = int(clock()), {"live": 0, "asked_again": 0, "failed": 0}
     for state in table.every(EVAL):
-        if state.get("status") not in (REQUESTED, RUNNING):
+        if state.get("status") not in WAITING:
             continue
         puuid = str(state["sk"])
         try:
@@ -58,15 +58,22 @@ def _puuid(body: str) -> str | None:
     return found["puuid"] if isinstance(found, dict) and isinstance(found.get("puuid"), str) else None
 
 
-def reopen(table, puuid: str, clock=time.time) -> None:
+def reopen(table, puuid: str, clock=time.time) -> bool:
     state, now = table.get(EVAL, puuid) or {}, int(clock())
+    if state.get("status") == READY:
+        return False
     drop = ("attempts", "refunded", "by") if state.get("refunded") else ("attempts", "refunded")
-    table.put(EVAL, puuid, queued_state(state, now, drop, started=state.get("started", now), expires=state.get("expires", now + KEEP_DAYS * DAY)))
+    queued = queued_state(state, now, drop, started=state.get("started", now), expires=state.get("expires", now + KEEP_DAYS * DAY))
+    if not state:
+        table.put(EVAL, puuid, queued)
+    elif not table.put_if(EVAL, puuid, queued, unchanged(state)):
+        return False
     table.delete(JOBS, puuid)
+    return True
 
 
 def redrive(sqs, queues: dict[str, str], table, request, clock=time.time) -> dict:
-    asked, moved, kept = set(), 0, 0
+    seen, asked, moved, kept = set(), 0, 0, 0
     for url in queues.values():
         while True:
             found = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, VisibilityTimeout=HOLD_SECONDS, WaitTimeSeconds=1).get("Messages", [])
@@ -77,10 +84,11 @@ def redrive(sqs, queues: dict[str, str], table, request, clock=time.time) -> dic
                 if puuid is None:
                     kept += 1
                     continue
-                if puuid not in asked:
-                    reopen(table, puuid, clock)
-                    request(puuid)
-                    asked.add(puuid)
+                if puuid not in seen:
+                    if reopen(table, puuid, clock):
+                        request(puuid)
+                        asked += 1
+                    seen.add(puuid)
                 sqs.delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
                 moved += 1
-    return {"players": len(asked), "deleted": moved, "kept": kept}
+    return {"players": asked, "deleted": moved, "kept": kept}

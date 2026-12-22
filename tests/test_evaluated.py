@@ -336,3 +336,28 @@ def test_an_evaluation_from_another_run_is_judged_by_when_the_served_run_was_pub
     # then
     assert published_after_the_evaluation == ["a"]
     assert published_long_before_it == []
+
+
+def test_the_last_ready_result_is_served_while_a_new_pull_runs_or_fails_until_it_lapses(tmp_path):
+    # given
+    now = {"t": START}
+    row = {"riot_id": "New#NA1", "expires": int(START) + 9000, "served": 100, "served_until": int(START) + 1000}
+    table = _Table({(NAMES, "new#na1"): {"puuid": "new"}, (EVAL, "new"): {**row, "status": "running"}})
+    client = _S3(_profile(), _vectors(["tend_dive_tmb_own", "rsp_kill_ours_near_converged"]))
+    players = EvaluatedPlayers(table, client, "bucket", tmp_path, clock=lambda: now["t"])
+
+    # when
+    running = players.find("new#na1")
+    table.items[(EVAL, "new")] = {**row, "status": "failed"}
+    failed = players.find("new#na1")
+    table.items[(EVAL, "new")] = {"status": READY, "expires": int(START) + 9000, "finished": 500, "served": 100, "served_until": int(START) + 1000}
+    newer = players.find("new#na1")
+    table.items[(EVAL, "new")] = {**row, "status": "failed"}
+    now["t"] += 1000
+    lapsed = players.find("new#na1")
+    table.items[(EVAL, "new")] = {"status": "running", "expires": int(START) + 9000}
+    first_pull = players.find("new#na1")
+
+    # then
+    assert running[0]["evaluated_at"] == failed[0]["evaluated_at"] == 100 and newer[0]["evaluated_at"] == 500 and client.calls == 4
+    assert lapsed is None and first_pull is None

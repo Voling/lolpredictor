@@ -1,11 +1,16 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from synergy import cache, config
 from synergy.api import create_app
+from synergy.ml import score
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, database_url, monkeypatch):
+    monkeypatch.setattr(config, "_settings", config.Settings(data_dir=tmp_path, database_url=database_url, redis_url="redis://127.0.0.1:1/0"))
+    monkeypatch.setattr(score, "_service", None)
+    monkeypatch.setattr(cache, "_cache", None)
     return TestClient(create_app(), raise_server_exceptions=False)
 
 
@@ -18,7 +23,7 @@ def test_status_answers_even_before_a_model_exists(client):
 def test_endpoints_refuse_politely_when_the_model_is_missing(client):
     for path in ("/api/players", "/api/players/nobody", "/api/partners/nobody"):
         response = client.get(path)
-        assert response.status_code in (200, 404, 503)
+        assert response.status_code == 503
 
 
 def test_pair_requires_both_players(client):
@@ -191,13 +196,17 @@ def test_a_shared_pair_expires_once_new_games_are_pulled_and_the_owner_gets_a_fr
     server._shared_pair("t-owner", ("pair", "Friend#NA1", None, None), check)
 
     # when
-    version["players"]["friend"] = "requested@2"
+    version.update(run="r2", code="new")
+    version["players"]["friend"] = ""
+    kept = server._open_share("tok", None)
+    version["players"]["friend"] = "ready@2"
     expired = server._open_share("tok", None)
     fresh = server._shared_pair("t-owner", ("pair", "Friend#NA1", None, None), check)
     reopened = server._open_share("tok", None)
 
     # then
-    assert expired["expired"] is True and [player["riot_id"] for player in expired["players"]] == ["Me#NA1", "Friend#NA1"]
+    assert kept["score"] == 61.0 and "expired" not in kept
+    assert expired["expired"] is True and [player["riot_id"] for player in expired["players"]] == ["Friend#NA1"]
     assert fresh["score"] == 64.0 and fresh["share"] == "tok" and reopened["score"] == 64.0 and "expired" not in reopened
 
 

@@ -157,7 +157,7 @@ def test_a_rejected_key_trips_one_breaker_for_every_caller_logs_once_per_trip_an
     table = LocalTable()
 
     def answer(request):
-        asked.append(request.headers["X-Riot-Token"])
+        asked.append((request.headers["X-Riot-Token"], request.url.path))
         return httpx.Response(403 if request.headers["X-Riot-Token"] == "dead-key" else 200, json={"puuid": "p"})
 
     def key():
@@ -182,8 +182,9 @@ def test_a_rejected_key_trips_one_breaker_for_every_caller_logs_once_per_trip_an
     rotated = one.account("a#na1")
 
     # then
+    asked = [(key, path.rsplit("/", 1)[-1]) for key, path in asked]
     assert (tripped.value.retry_after, held.value.retry_after, again.value.retry_after) == (600.0, pytest.approx(500.0), 600.0)
-    assert asked == ["dead-key", "dead-key", "new-key"] and rotated == {"puuid": "p"} and str(held.value) == "Riot isn't answering us right now. Try again later."
+    assert asked == [("dead-key", "na1"), ("dead-key", "RANKED_SOLO_5x5")] * 2 + [("new-key", "na1")] and rotated == {"puuid": "p"} and str(held.value) == "Riot isn't answering us right now. Try again later."
     assert [record.getMessage() for record in caplog.records] == ["riot key rejected with 403, holding every Riot call for 600s"] * 2
 
 
@@ -222,3 +223,73 @@ def test_riot_answers_are_sorted_into_permanent_and_passing_failures():
     # then
     assert isinstance(found["NA1_1"], NotFound) and type(found["NA1_2"]) is RiotRefused
     assert all(type(found[match_id]) is LinkError for match_id in ("NA1_3", "NA1_4"))
+
+
+def test_a_403_on_a_typed_name_holds_nobody_back_while_the_key_still_works():
+    # given
+    asked = []
+
+    def answer(request):
+        asked.append(request.url.raw_path.decode())
+        return httpx.Response(403 if "by-riot-id" in request.url.path else 200, json={})
+
+    limits = LocalTable()
+    riot = RiotAccounts(lambda: "key", "na1", "americas", RiotLimiter(limits, PERSONAL, clock=lambda: START), httpx.Client(transport=httpx.MockTransport(answer)))
+
+    # when
+    with pytest.raises(RiotRefused) as refused:
+        riot.account("odd name#na1")
+    for name in ("..#x", "x#.", "a#b#c"):
+        with pytest.raises(LinkError):
+            riot.account(name)
+
+    # then
+    assert asked == ["/riot/account/v1/accounts/by-riot-id/odd%20name/na1", "/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5"]
+    assert "Check the name and tag" in str(refused.value) and riot.limiter.held("key") == 0.0 and riot.league("p") == []
+
+
+def test_a_403_on_a_path_we_built_and_any_401_still_trip_the_breaker():
+    # given
+    def riot(status):
+        return RiotAccounts(lambda: "key", "na1", "americas", RiotLimiter(LocalTable(), PERSONAL, clock=lambda: START), httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(status))))
+
+    built, typed = riot(403), riot(401)
+
+    # when
+    with pytest.raises(RiotUnavailable):
+        built.match("NA1_1")
+    with pytest.raises(RiotUnavailable):
+        typed.account("a#na1")
+
+    # then
+    assert built.limiter.held("key") == typed.limiter.held("key") == 600.0
+
+
+def test_an_answer_that_is_not_json_is_a_passing_failure():
+    # given
+    riot = RiotAccounts(lambda: "key", "na1", "americas", RiotLimiter(LocalTable(), PERSONAL, clock=lambda: START), httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, text="<html>"))))
+
+    # when
+    with pytest.raises(LinkError) as odd:
+        riot.match("NA1_1")
+
+    # then
+    assert type(odd.value) is LinkError and "couldn't reach Riot" in str(odd.value)
+
+
+def test_accounts_in_southeast_asia_are_asked_on_the_asia_host_and_matches_on_their_own():
+    # given
+    table, asked = LocalTable(), []
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: asked.append((request.url.host.split(".")[0], request.url.path.split("/")[2])) or httpx.Response(200, json={})))
+    riot = RiotAccounts(lambda: "key", "sg2", "sea", RiotLimiter(table, PERSONAL, clock=lambda: START), client)
+
+    # when
+    riot.account("a#sg2")
+    riot.account_by_puuid("p")
+    riot.match_ids("p", "ranked")
+    riot.game("SG2_1")
+    riot.league("p")
+
+    # then
+    assert asked == [("asia", "account")] * 2 + [("sea", "match")] * 3 + [("sg2", "league")]
+    assert {route: table.get(LIMITS, f"{route}#120")["used"] for route in ("asia", "sea", "sg2")} == {"asia": 2, "sea": 3, "sg2": 1}

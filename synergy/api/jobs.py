@@ -59,8 +59,8 @@ def history_batch(event: dict) -> dict:
     parts = get_parts()
     return run_batch(
         event.get("Records", []),
-        lambda body, message_id: orchestrate(body["puuid"], parts.riot, parts.table, parts.store, parts.send, parts.launch, parts.full),
-        lambda body, message_id, error: abandon_history(parts.table, body, error),
+        lambda body, message_id: orchestrate(body["puuid"], parts.riot, parts.table, parts.store, parts.send, parts.launch, parts.full, message_id=message_id),
+        lambda body, message_id, error: abandon_history(parts.table, body, error, message_id=message_id),
         parts.settings.history_retries,
         parts.table,
         parts.defer(parts.settings.history_queue),

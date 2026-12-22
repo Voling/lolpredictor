@@ -54,6 +54,13 @@ class PairingError(ValueError):
     pass
 
 
+def _named(query: str) -> tuple[str, str]:
+    try:
+        return split_riot_id(query)
+    except ValueError as exc:
+        raise PairingError(str(exc)) from exc
+
+
 def epoch_of(value) -> int | None:
     if value is None or pd.isna(value) or not value:
         return None
@@ -137,7 +144,7 @@ class SynergyService:
         if query in profiles.index:
             return self._freshest(profiles.loc[query])
         if "#" in query:
-            name, tag = split_riot_id(query)
+            name, tag = _named(query)
             found = profiles[
                 (profiles["game_name"].str.lower() == name.lower())
                 & (profiles["tag_line"].str.lower() == tag.lower())
@@ -218,7 +225,7 @@ class SynergyService:
         _, profiles = self._require()
         if "#" not in query:
             raise UnknownPlayer(query)
-        name, tag = split_riot_id(query)
+        name, tag = _named(query)
         names = known_names(self.settings)
         puuid = names.get((name.lower(), tag.lower())) if names is not None else self._alias_in_database(name, tag)
         if puuid is None or puuid not in profiles.index:

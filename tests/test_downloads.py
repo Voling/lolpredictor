@@ -5,7 +5,7 @@ import pytest
 
 from synergy.api.accounts import UNREACHABLE, LinkError, LocalTable, NotFound, RateLimited, RiotAccounts, RiotRefused
 from synergy.api.downloads import ATTEMPTS, JOBS, NO_GAMES, NONE_FETCHED, STORE_FULL, abandon_download, abandon_history, backoff, download, orchestrate, pull_history, run_batch
-from synergy.api.evaluate import EVAL, FAILED, PLAYER, REQUESTED, RUNNING, SYSTEM, shape
+from synergy.api.evaluate import EVAL, FAILED, PLAYER, READY, REQUESTED, RUNNING, SYSTEM, shape
 from synergy.api.limiter import LIMITS, RiotLimiter
 from synergy.config import Settings
 
@@ -374,3 +374,86 @@ def test_the_local_runner_downloads_a_history_into_its_folder_under_the_shared_l
     assert report["complete"] is True and report["error"] is None and (report["games"], report["cached"], report["downloaded"]) == (3, 1, 2)
     assert report["calls"] == 7 and report["rate_limited"] == 1
     assert sorted(path.name for path in (tmp_path / "history_cache" / "games").iterdir()) == ["NA1_1.json.gz", "NA1_2.json.gz", "NA1_3.json.gz"]
+
+
+def _asked(table, riot, message_id, launched, store=None, sent=None):
+    return orchestrate("me", riot, table, store or _Store(), (sent if sent is not None else []).append, launched.append, clock=lambda: START, message_id=message_id)
+
+
+@pytest.mark.parametrize("state", [{"status": READY, "finished": 5}, {"status": FAILED, "kind": SYSTEM}, {"status": RUNNING, "step": "embedding", "task": "task-a"}])
+def test_a_replayed_request_never_moves_an_evaluation_that_is_done_or_computing(state):
+    # given
+    table, riot, launched = LocalTable(), _Riot(["NA1_1"]), []
+    table.put(EVAL, "me", {"riot_id": "Me#NA1", "started": int(START), "updated": int(START), **state})
+    before = table.get(EVAL, "me")
+
+    # when
+    found = _asked(table, riot, "h-2", launched, _Store(["NA1_1"]))
+    abandon_history(table, {"puuid": "me"}, LinkError(UNREACHABLE), message_id="h-2")
+
+    # then
+    assert found is None and riot.calls == [] and launched == [] and table.get(EVAL, "me") == before and table.get(JOBS, "me") is None
+
+
+def test_a_second_copy_of_a_request_is_dropped_while_the_first_can_be_retried_and_an_older_job_does_not_count():
+    # given
+    table, riot, launched = LocalTable(), _Riot(["NA1_1"]), []
+    table.put(EVAL, "me", {"status": REQUESTED, "started": int(START), "updated": int(START)})
+    table.put(JOBS, "me", {"job": "old", "message": "h-0", "started": int(START) - 500})
+    first = _asked(table, riot, "h-1", launched)
+
+    # when
+    copy = _asked(table, riot, "h-2", launched)
+    abandon_history(table, {"puuid": "me"}, LinkError(UNREACHABLE), message_id="h-2")
+    retried = _asked(table, riot, "h-1", launched)
+
+    # then
+    assert first is not None and copy is None and retried["job"] != first["job"] and table.get(EVAL, "me")["status"] == RUNNING
+    assert table.get(JOBS, "me")["job"] == retried["job"]
+
+
+def test_a_request_that_loses_its_evaluation_midway_writes_nothing_over_it():
+    # given
+    table, launched = LocalTable(), []
+    table.put(EVAL, "me", {"status": REQUESTED, "started": int(START), "updated": int(START)})
+
+    class _Slow(_Riot):
+        def match_ids(self, puuid, kind, count=100):
+            table.put(EVAL, "me", {"status": READY, "finished": 9})
+            return super().match_ids(puuid, kind, count)
+
+    # when
+    found = [_asked(table, _Slow(["NA1_1"]), "h-1", launched), _asked(table, _Slow([]), "h-1", launched)]
+
+    # then
+    assert found == [None, None] and table.get(EVAL, "me") == {"status": READY, "finished": 9}
+
+
+def test_a_riot_outage_fails_the_evaluation_as_ours_while_a_few_lost_games_are_skipped():
+    # given
+    ids = [f"NA1_{index}" for index in range(30)]
+
+    def outcome(lost, cached=()):
+        table, store, riot, messages, launched = _started(ids, cached=cached)
+        riot.broken = {match_id: LinkError(UNREACHABLE) for match_id in lost}
+        _downloads([_record(body, match_id) for match_id, body in messages.items()], riot, table, store, launched, [], retries=1)
+        return table.get(EVAL, "me"), launched
+
+    # when
+    (total, none), (few, some), (many, _) = outcome(ids), outcome(ids[:3]), outcome(ids[:4])
+
+    # then
+    assert (total["status"], total["kind"], none) == (FAILED, SYSTEM, []) and "hit a problem" in total["error"]
+    assert few["status"] == RUNNING and some == ["me"] and (many["status"], many["kind"]) == (FAILED, SYSTEM)
+
+
+def test_a_late_failure_of_a_download_never_fails_an_evaluation_that_was_already_handed_on():
+    # given
+    table, store, riot, messages, launched = _started(["NA1_1"])
+    download(messages["NA1_1"], "m-1", riot, table, store, launched.append, clock=lambda: START)
+
+    # when
+    abandon_download(table, messages["NA1_1"], "m-2", RuntimeError("S3 is down"), launched.append)
+
+    # then
+    assert launched == ["me"] and table.get(EVAL, "me")["status"] == RUNNING and table.get(JOBS, "me") is not None

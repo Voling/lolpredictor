@@ -122,3 +122,16 @@ def test_a_redrive_asks_once_for_each_player_resets_their_tries_charges_nobody_a
     assert (b["status"], b["by"], "attempts" in b) == (REQUESTED, "visitor#x", False) and (c["status"], c["started"]) == (REQUESTED, int(START) + 600)
     assert table.get(JOBS, "a") is None and table.get("user#user-1", f"evals#{TODAY}")["used"] == 1
     assert [message["Body"] for message in sqs.queues["downloads"]] == ["not a job"] and sqs.queues["history"] == sqs.queues["evaluate"] == []
+
+
+def test_a_redrive_leaves_a_player_who_has_since_become_ready():
+    # given
+    table, asked = LocalTable(), []
+    _player(table, "a", status=READY, finished=int(START) + 50)
+    sqs = _Sqs({"history": ['{"puuid": "a"}']})
+
+    # when
+    found = redrive(sqs, {"history": "history"}, table, asked.append, clock=lambda: START + 600)
+
+    # then
+    assert found == {"players": 0, "deleted": 1, "kept": 0} and asked == [] and table.get(EVAL, "a")["status"] == READY

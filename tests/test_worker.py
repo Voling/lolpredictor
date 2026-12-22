@@ -1,12 +1,13 @@
 import gzip
 import json
+import time
 
 import numpy as np
 import pytest
 
-from synergy.api.accounts import LocalTable, NotFound
+from synergy.api.accounts import LinkError, LocalTable, NotFound
 from synergy.api.downloads import JOBS, NO_GAMES, NONE_FETCHED, GameStore, NoGames
-from synergy.api.evaluate import EVAL, FAILED, PLAYER, READY, REQUESTED, RUNNING, SYSTEM, Progress, Superseded
+from synergy.api.evaluate import EVAL, FAILED, PLAYER, READY, REQUESTED, RUNNING, SYSTEM, Progress, Superseded, day_of, written_key
 from synergy.config import Settings
 from synergy.worker import Interrupted, claim, fetch_games, run_claimed
 
@@ -86,7 +87,7 @@ def test_without_a_job_the_evaluator_lists_the_games_itself_and_stores_new_ones_
     # then
     assert [match_id for match_id, _, _ in games] == ["NA1_1", "NA1_2"] and games[0][2] == {"info": {"frames": [1]}}
     assert riot.calls == [("ids", "ranked", 50), ("game", "NA1_2")]
-    assert "games/NA1_2.json.gz" in s3.objects and table.get("evaluated", "bytes")["used"] == len(s3.objects["games/NA1_2.json.gz"])
+    assert "games/NA1_2.json.gz" in s3.objects and table.get("evaluated", written_key(day_of(time.time())))["used"] == len(s3.objects["games/NA1_2.json.gz"])
     assert seen == [("fetching", 0, 50), ("fetching", 1, 2), ("fetching", 2, 2)]
 
 
@@ -402,3 +403,27 @@ def test_an_encoder_saved_with_its_champion_names_reads_the_champion_that_was_pl
     # then
     values = [column for column in garen.columns if column not in ("puuid", "position")]
     assert len(garen) == 1 and not np.allclose(garen[values].to_numpy(dtype=float), ahri[values].to_numpy(dtype=float))
+
+
+def test_games_riot_failed_to_send_are_skipped_when_few_and_retried_later_when_many():
+    # given
+    class _Failing(_Riot):
+        def game(self, match_id):
+            if match_id in self.dead:
+                raise LinkError("Riot is having trouble right now.")
+            return super().game(match_id)
+
+    ids = [f"NA1_{number}" for number in range(20)]
+
+    def fetched(lost):
+        store = GameStore(_S3(), "bucket", LocalTable(), 10 << 30)
+        return fetch_games(_Failing(ids, dead=ids[:lost]), store, LocalTable(), "me", lambda *parts: None, pause=lambda seconds: None)
+
+    # when
+    few = fetched(2)
+    with pytest.raises(LinkError) as many:
+        fetched(3)
+
+    # then
+    assert len(few) == 18
+    assert not isinstance(many.value, NotFound)

@@ -8,6 +8,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
+from fake_tables import MemoryTable
 
 from synergy.api import server
 from synergy.api.accounts import (
@@ -21,73 +22,21 @@ from synergy.api.accounts import (
     QuotaExceeded,
     RateLimited,
     RiotBusy,
+    SignInUnavailable,
     SigningKeys,
     TokenVerifier,
+    cognito_verifier,
     request_key,
     riot_id_of,
 )
 from synergy.api.evaluate import Evaluations
 from synergy.api.history import History
+from synergy.config import Settings
 from synergy.ml.score import UNKNOWN_NOTE, UnknownPlayer
 
 ISSUER = "https://cognito-idp.us-west-2.amazonaws.com/us-west-2_test"
 DAY = 86_400
 START = 1_790_000_000.0
-
-
-class MemoryTable:
-    def __init__(self):
-        self.items = {}
-
-    def get(self, pk, sk):
-        found = self.items.get((pk, sk))
-        return dict(found) if found is not None else None
-
-    def put(self, pk, sk, values):
-        self.items[(pk, sk)] = dict(values)
-
-    def delete(self, pk, sk):
-        self.items.pop((pk, sk), None)
-
-    def claim(self, pk, sk, owner):
-        found = self.items.get((pk, sk))
-        if found is not None and found["owner"] != owner:
-            return False
-        self.items[(pk, sk)] = {"owner": owner}
-        return True
-
-    def reserve(self, pk, sk, owner, now, expires):
-        found = self.items.get((pk, sk))
-        if found is not None and found["owner"] != owner and found["expires"] >= now:
-            return False
-        self.items[(pk, sk)] = {"owner": owner, "expires": expires}
-        return True
-
-    def release(self, pk, sk, owner):
-        if self.items.get((pk, sk), {}).get("owner") == owner:
-            del self.items[(pk, sk)]
-
-    def latest(self, pk, limit):
-        keys = sorted((key for key in self.items if key[0] == pk), key=lambda key: key[1], reverse=True)[:limit]
-        return [{"pk": key[0], "sk": key[1], **self.items[key]} for key in keys]
-
-    def add(self, pk, sk, amount, limit, expires):
-        found = self.items.get((pk, sk))
-        if found is not None and found["used"] > limit - amount:
-            return None
-        used = (found or {"used": 0})["used"] + amount
-        self.items[(pk, sk)] = {"used": used, "expires": expires}
-        return used
-
-    def charge(self, pk, counter, request, amount, limit, expires):
-        if (pk, request) in self.items:
-            return "duplicate"
-        found = self.items.get((pk, counter))
-        if found is not None and found["used"] > limit - amount:
-            return "full"
-        self.items[(pk, request)] = {"expires": expires}
-        self.add(pk, counter, amount, limit, expires)
-        return "charged"
 
 
 class FakeRiot:
@@ -218,10 +167,12 @@ def test_a_failed_key_fetch_is_retried_within_seconds_not_minutes(keys):
     verifier = TokenVerifier(ISSUER, SigningKeys(fetch, clock=lambda: now["t"]))
 
     # when
-    with pytest.raises(AuthError) as outage:
+    with pytest.raises(SignInUnavailable) as outage:
+        verifier.subject(_token(private))
+    with pytest.raises(SignInUnavailable):
         verifier.subject(_token(private))
     now["t"] += 11.0
-    with pytest.raises(AuthError):
+    with pytest.raises(SignInUnavailable):
         verifier.subject(_token(private))
     now["t"] += 11.0
     user = verifier.subject(_token(private))
@@ -232,14 +183,15 @@ def test_a_failed_key_fetch_is_retried_within_seconds_not_minutes(keys):
 
 def test_a_riot_id_needs_a_name_and_a_tag():
     # given
-    texts = ["  Faker  #  KR1 ", "Faker", "#KR1", "x" * 30 + "#" + "y" * 20]
+    good = {"  Faker  #  KR1 ": "Faker#KR1", "페이커#T1ㅋ": "페이커#T1ㅋ", "Dr. Mundo.#e.w": "Dr. Mundo.#e.w", "Ñandú/%#ñ1": "Ñandú/%#ñ1"}
+    bad = ["Faker", "#KR1", "x" * 30 + "#" + "y" * 20, "..#x", "x#..", ".#.", ". .#x", "a#na1|b#na1", "a#b#c"]
 
     # when
-    first = riot_id_of(texts[0])
+    read = {text: riot_id_of(text) for text in good}
 
     # then
-    assert first == "Faker#KR1"
-    for text in texts[1:]:
+    assert read == good
+    for text in bad:
         with pytest.raises(LinkError):
             riot_id_of(text)
 
@@ -962,13 +914,13 @@ class _Queue:
     accounts_table = ""
 
 
-def _visitor_setup(monkeypatch, known, made_up=(), **limits):
+def _visitor_setup(monkeypatch, known, made_up=(), statuses={}, **limits):
     accounts = _visitors(**limits)
     asked = []
 
     def pending(owner, name):
         asked.append((owner, name))
-        return {"riot_id": name, "status": "refused" if name in made_up else "requested"}
+        return {"riot_id": name, "status": "refused", "unknown": True} if name in made_up else {"riot_id": name, "status": statuses.get(name, "requested")}
 
     monkeypatch.setattr(server, "get_accounts", lambda: accounts)
     monkeypatch.setattr(server, "get_service", lambda: _Players(known))
@@ -1111,3 +1063,109 @@ def test_the_visitor_address_is_read_only_from_the_header_the_edge_sets():
 
     # then
     assert addresses == ("203.0.113.7", "127.0.0.1")
+
+
+def test_the_verifier_reads_the_keys_and_the_issuer_of_the_configured_pool(keys, monkeypatch):
+    # given
+    private, public = keys
+    published, asked = {"keys": [{**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(public)), "kid": "key-1"}]}, []
+    monkeypatch.setattr("synergy.api.accounts._published_keys", lambda url: asked.append(url) or published)
+
+    # when
+    user = cognito_verifier(Settings(cognito_region="us-west-2", cognito_pool_id="us-west-2_test")).subject(_token(private))
+
+    # then
+    assert user == "user-1" and asked == [f"{ISSUER}/.well-known/jwks.json"]
+
+
+def test_a_request_key_tells_apart_parts_that_only_look_alike_when_joined():
+    # given
+    lists = [("a|b|c",), ("a", "b", "c"), ("a|b", "c"), ("a", "b|c")]
+
+    # when
+    keys_of = {request_key("friends", "2026-09-27", *names) for names in lists}
+
+    # then
+    assert len(keys_of) == 4 and request_key("friends", "2026-09-27", " A ", None) == request_key("friends", "2026-09-27", "a", "")
+
+
+def test_a_refund_after_midnight_goes_to_the_day_that_was_charged():
+    # given
+    midnight = START - START % DAY + DAY
+    now = {"t": midnight - 30}
+    accounts = _visitors(clock=lambda: now["t"])
+    visitor, day = accounts.visitor("203.0.113.7"), accounts.day()
+    accounts.spend("user-1", 5, "m" * 40, day)
+    accounts.visitor_spend(visitor, 5, "v" * 40, day)
+
+    # when
+    now["t"] = midnight + 30
+    accounts.refund("user-1", 5, "m" * 40, day)
+    accounts.visitor_refund(visitor, 2, "v" * 40, day, paid=3)
+
+    # then
+    used = {pk: accounts.table.get(pk, f"duos#{day}")["used"] for pk in ("user#user-1", visitor, "anonymous")}
+    assert used == {"user#user-1": 0, visitor: 3, "anonymous": 3} and accounts.status("user-1")["remaining"] == 20
+    assert not any(sk == f"duos#{accounts.day()}" for _, sk in accounts.table.items)
+
+
+def test_a_metered_check_that_fails_past_midnight_leaves_both_days_untouched(monkeypatch):
+    # given
+    midnight = START - START % DAY + DAY
+    now = {"t": midnight - 1}
+    accounts = _accounts(clock=lambda: now["t"])
+    day = accounts.day()
+    monkeypatch.setattr(server, "get_accounts", lambda: accounts)
+
+    def slow(me, service):
+        now["t"] = midnight + 1
+        raise RuntimeError("boom")
+
+    # when
+    with pytest.raises(RuntimeError):
+        server._scored(server._Member("user-1"), lambda service: "me", None, ("pair", "b", None, None), 1, slow, lambda found: 0, lambda *parts: [])
+
+    # then
+    assert accounts.table.get("user#user-1", f"duos#{day}")["used"] == 0 and accounts.table.get("user#user-1", f"duos#{accounts.day()}") is None
+
+
+def test_a_link_attempt_given_back_past_midnight_goes_to_its_own_day():
+    # given
+    midnight = START - START % DAY + DAY
+    now = {"t": midnight - 1}
+
+    class _Slow(FakeRiot):
+        def account(self, riot_id):
+            now["t"] = midnight + 1
+            raise RateLimited(30.0)
+
+    accounts = _accounts(clock=lambda: now["t"], riot=_Slow())
+    day = accounts.day()
+
+    # when
+    with pytest.raises(RateLimited):
+        accounts.start_link("user-1", "a#na1")
+
+    # then
+    assert accounts.table.get("user#user-1", f"links#{day}")["used"] == 0 and accounts.table.get("user#user-1", f"links#{accounts.day()}") is None
+
+
+def test_the_rest_of_a_partly_refunded_request_is_paid_once_and_a_marker_without_an_amount_counts_as_paid():
+    # given
+    accounts, key = _visitors(everyone=6), "r" * 40
+    day, visitor = accounts.day(), accounts.visitor("203.0.113.7")
+    accounts.visitor_spend(visitor, 5, key, day)
+    accounts.visitor_refund(visitor, 3, key, day, paid=2)
+
+    # when
+    more = [accounts.visitor_pay_rest(visitor, owed, key, day) for owed in (2, 4, 4, 3)]
+    accounts.visitor_spend(accounts.visitor("198.51.100.4"), 2, None, day)
+    with pytest.raises(QuotaExceeded) as full:
+        accounts.visitor_pay_rest(visitor, 5, key, day)
+    accounts.spend("user-1", 3, key, day)
+    old = accounts.pay_rest("user-1", 9, key, day)
+
+    # then
+    assert more == [0, 2, 0, 0] and "full for today" in str(full.value) and old == 0
+    assert accounts.table.get(visitor, f"duos#{day}")["used"] == 4 and accounts.table.get("anonymous", f"duos#{day}")["used"] == 6
+    assert accounts.table.get(visitor, f"request#{key}")["paid"] == 4 and accounts.status("user-1")["remaining"] == 17

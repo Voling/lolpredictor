@@ -14,17 +14,19 @@ from pydantic import BaseModel, Field
 from ..cache import get_cache
 from ..config import get_settings
 from ..features.outsider import corpus_quantiles, outsider_pair, outsider_profile
+from ..features.positions import parse_position
 from ..ml import score
-from ..ml.score import UNKNOWN_NOTE, UnknownPlayer, epoch_of, get_service, reload_service, riot_id
+from ..ml.score import UNKNOWN_NOTE, PairingError, UnknownPlayer, epoch_of, get_service, reload_service, riot_id
 from ..ml.serving import champions_of, warm
 from ..pipeline import served_summary
-from .accounts import Accounts, AuthError, Busy, DynamoTable, LinkError, QuotaExceeded, RiotBusy, cognito_verifier, request_key, riot_id_of
+from ..riot.routing import split_riot_id
+from .accounts import Accounts, AuthError, BadRiotId, Busy, DynamoTable, LinkError, QuotaExceeded, RiotBusy, RiotRefused, cognito_verifier, request_key, riot_id_of
 from .artifacts import bucket_of, current_run, fetch_run
 from .customs import SharedCustoms
-from .evaluate import EVAL, GIB, READY, UNDER_WAY, Evaluations, queued_state, shape, store_size, unchanged
+from .evaluate import EVAL, GIB, READY, Evaluations, queued_state, shape, store_size, unchanged
 from .history import History, duo_view, public, summary_of
 from .limiter import riot_client
-from .shares import Shares, code_version, pair_puuids, stamp
+from .shares import Shares, code_version, pair_puuids, pulled_since, stamp
 
 logger = logging.getLogger(__name__)
 LIMIT = 40
@@ -108,23 +110,30 @@ def get_stored_customs() -> SharedCustoms:
     return _stored_customs
 
 
-def _customs_between(left: str, right: str) -> list[dict]:
-    return _games_between(get_customs, left, right)
+class _Customs:
+    def __init__(self, source):
+        self.source, self.found = source, None
 
-
-def _stored_customs_between(left: str, right: str) -> list[dict]:
-    return _games_between(get_stored_customs, left, right)
-
-
-def _games_between(customs, left: str, right: str) -> list[dict]:
-    try:
-        games, complete = customs().between(left, right)
-        if not complete:
+    def __call__(self, left: str, right: str) -> list[dict]:
+        self.found = None
+        try:
+            games, complete = self.source().between(left, right)
+        except Exception:
+            logger.exception("customs lookup failed")
+            return []
+        if complete:
+            self.found = [str(game["match_id"]) for game in games]
+        else:
             logger.info("customs between %s and %s are incomplete this time", left[:8], right[:8])
         return games
-    except Exception:
-        logger.exception("customs lookup failed")
-        return []
+
+    def same(self, version: dict, puuids: list[str]) -> bool:
+        if "customs" not in version:
+            return True
+        if version["customs"] is None or len(puuids) != 2:
+            return False
+        self(*puuids)
+        return self.found is None or self.found == version["customs"]
 
 
 def _queue_evaluation(puuid: str) -> None:
@@ -159,20 +168,24 @@ def get_evaluations() -> Evaluations:
 def _pending(user: str, name: str) -> dict | None:
     if not get_settings().history_queue:
         return None
-    message = None
+    message, unknown = None, {}
     try:
         get_evaluations().refuse(user, name)
     except (LinkError, QuotaExceeded) as exc:
         message = str(exc)
+        if isinstance(exc, (RiotRefused, BadRiotId)):
+            unknown = {"unknown": True}
     except RiotBusy:
         raise
     except Exception:
         logger.exception("could not request an evaluation")
         return None
-    return shape(get_evaluations().lookup(name), name, message)
+    return {**shape(get_evaluations().lookup(name), name, message), **unknown}
 
 
 def _refresh(user: str, name: str) -> dict:
+    if "#" in name:
+        name = riot_id_of(name)
     service = _ready()
     latest = None
     try:
@@ -219,7 +232,7 @@ CODE = code_version(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _version(puuids: list[str]) -> dict:
-    return {"run": _current_run(), "code": CODE, "players": {puuid: stamp(get_evaluations().status(puuid)) for puuid in puuids}}
+    return {"run": _current_run(), "code": CODE, "players": {puuid: stamp(get_evaluations().status(puuid), time.time()) for puuid in puuids}}
 
 
 def _pair_names(payload: dict) -> str:
@@ -231,22 +244,30 @@ def _viewer(x_auth: str | None, owner: str) -> str:
         return "anonymous"
     try:
         return "owner" if get_verifier().subject(x_auth) == owner else "account"
-    except AuthError:
+    except (AuthError, Busy):
         return "anonymous"
 
 
-def _shared_pair(x_auth: str | None, query: tuple, check, name: str | None = None) -> dict:
+def _shared_pair(x_auth: str | None, query: tuple, check, name: str | None = None, customs: _Customs | None = None) -> dict:
     user = get_verifier().subject(x_auth)
     linked = get_accounts().linked_puuid(user)
     one = linked if linked and not name else riot_id_of(name or "")
-    return _saved_pair(user, (*query, one), check, _Member(user, linked).left)
+    return _saved_pair(user, (*query, one), check, _Member(user, linked).left, customs)
 
 
-def _saved_pair(owner: str, query: tuple, check, left=dict) -> dict:
+def _fresh(saved: dict | None, customs: _Customs | None) -> bool:
+    if saved is None:
+        return False
+    puuids, version = pair_puuids(saved["payload"]), dict(saved["version"])
+    same = {name: value for name, value in version.items() if name != "customs"} == _version(puuids)
+    return same and (customs is None or customs.same(version, puuids))
+
+
+def _saved_pair(owner: str, query: tuple, check, left=dict, customs: _Customs | None = None) -> dict:
     shares = get_shares()
     try:
         saved = shares.find(owner, query)
-        fresh = saved is not None and saved["version"] == _version(pair_puuids(saved["payload"]))
+        fresh = _fresh(saved, customs)
     except Exception:
         logger.exception("could not read the saved pair")
         saved, fresh = None, False
@@ -256,7 +277,8 @@ def _saved_pair(owner: str, query: tuple, check, left=dict) -> dict:
     found = check()
     if found.get("interaction"):
         try:
-            found["share"] = shares.save(owner, query, found, _version(pair_puuids(found)))
+            version = {**_version(pair_puuids(found)), **({} if customs is None else {"customs": customs.found})}
+            found["share"] = shares.save(owner, query, found, version)
         except Exception:
             logger.exception("could not save the pair for sharing")
     return found
@@ -267,9 +289,10 @@ def _open_share(share: str, x_auth: str | None) -> dict:
     if saved is None:
         raise HTTPException(404, "This link has expired. Ask for a new one.")
     payload = saved["payload"]
-    if saved["version"] != _version(pair_puuids(payload)):
+    pulled = pulled_since(saved["version"].get("players", {}), _version(pair_puuids(payload))["players"])
+    if pulled:
         logger.info("share expired share=%s pair=%s", share, _pair_names(payload))
-        return {"expired": True, "players": payload.get("players", []), "positions": payload.get("positions"), "shared_at": saved["at"]}
+        return {"expired": True, "players": [player for player in payload["players"] if player["puuid"] in pulled], "positions": payload.get("positions"), "shared_at": saved["at"]}
     logger.info("share served share=%s viewer=%s pair=%s age=%ds", share, _viewer(x_auth, saved["owner"]), _pair_names(payload), int(time.time()) - saved["at"])
     return {**payload, "shared_at": saved["at"]}
 
@@ -348,6 +371,18 @@ def _handle(call):
         raise HTTPException(400, str(exc)) from exc
     except UnknownPlayer as exc:
         raise HTTPException(404, f"We can't find {exc} in our data. Check the name and tag.") from exc
+    except PairingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _readable(names=(), positions=()) -> None:
+    try:
+        for name in names:
+            if "#" in (name or ""):
+                split_riot_id(name)
+        for position in positions:
+            if position:
+                parse_position(position)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -356,11 +391,14 @@ class _Member:
     def __init__(self, user: str, linked: str | None = None):
         self.owner, self.linked = user, linked
 
-    def spend(self, count: int, request: str) -> tuple[int, bool]:
-        return get_accounts().spend(self.owner, count, request)
+    def spend(self, count: int, request: str, day: str) -> tuple[int, bool]:
+        return get_accounts().spend(self.owner, count, request, day)
 
-    def refund(self, count: int, request: str | None = None) -> None:
-        get_accounts().refund(self.owner, count, request)
+    def refund(self, count: int, request: str, day: str, paid: int = 0) -> None:
+        get_accounts().refund(self.owner, count, request, day, paid)
+
+    def pay_rest(self, owed: int, request: str, day: str) -> int:
+        return get_accounts().pay_rest(self.owner, owed, request, day)
 
     def keep(self, kind: str, request: str, found: dict, duos: list[dict], me: str) -> None:
         _save_check(self.owner, kind, request, found, duos, None if self.linked is None else self.linked in {me, *pair_puuids(found)})
@@ -376,11 +414,14 @@ class _Visitor:
     def __init__(self, visitor: str):
         self.owner = visitor
 
-    def spend(self, count: int, request: str) -> tuple[int, bool]:
-        return 0, get_accounts().visitor_spend(self.owner, count, request)
+    def spend(self, count: int, request: str, day: str) -> tuple[int, bool]:
+        return 0, get_accounts().visitor_spend(self.owner, count, request, day)
 
-    def refund(self, count: int, request: str | None = None) -> None:
-        get_accounts().visitor_refund(self.owner, count, request)
+    def refund(self, count: int, request: str, day: str, paid: int = 0) -> None:
+        get_accounts().visitor_refund(self.owner, count, request, day, paid)
+
+    def pay_rest(self, owed: int, request: str, day: str) -> int:
+        return get_accounts().visitor_pay_rest(self.owner, owed, request, day)
 
     def keep(self, kind: str, request: str, found: dict, duos: list[dict], me: str) -> None:
         logger.info("visitor check kind=%s players=%s", kind, " + ".join(str(name) for name in summary_of(kind, found)["names"]))
@@ -389,7 +430,7 @@ class _Visitor:
         return {}
 
     def kept(self, pendings: list) -> int:
-        return sum(1 for pending in pendings if pending and pending["status"] not in UNDER_WAY)
+        return sum(1 for pending in pendings if pending and pending.get("unknown"))
 
 
 def _metered(token: str | None, query: tuple, count: int, call, unscored=lambda found: 0, remember=lambda found, me, service: [], name: str | None = None) -> dict:
@@ -406,7 +447,7 @@ def _metered(token: str | None, query: tuple, count: int, call, unscored=lambda 
         if pending:
             return {"score": None, "pending": pending, "remaining": accounts.status(user)["remaining"]}
         raise LinkError("Your Riot account isn't in our data yet.")
-    return _scored(member, lambda service: linked, service, query, count, call, unscored, remember)
+    return _scored(member, lambda service: linked, service, (*query, linked), count, call, unscored, remember)
 
 
 def _visited(visitor: str, name: str | None, query: tuple, count: int, call, unscored=lambda found: 0, remember=lambda found, me, service: []) -> dict:
@@ -418,30 +459,31 @@ def _resolved(name: str):
     return lambda service: service.resolve(name)["puuid"]
 
 
-def _pending_refunded(asker, name: str, charged: int, request: str) -> dict | None:
+def _pending_refunded(asker, name: str, charged: int, request: str, day: str) -> dict | None:
     pending = None
     try:
         pending = _pending(asker.owner, name)
         return pending
     finally:
         if charged:
-            asker.refund(charged - asker.kept([pending]), request)
+            asker.refund(charged - asker.kept([pending]), request, day)
 
 
 def _scored(asker, anchor, service, query: tuple, count: int, call, unscored, remember) -> dict:
-    request = request_key(*query[:1], get_accounts().day(), *query[1:])
-    left, charged = asker.spend(count, request)
+    day = get_accounts().day()
+    request = request_key(query[0], day, *query[1:])
+    left, charged = asker.spend(count, request, day)
     try:
         me = anchor(service)
         found = call(me, service)
     except UnknownPlayer as exc:
-        pending = _pending_refunded(asker, str(exc), count if charged else 0, request)
+        pending = _pending_refunded(asker, str(exc), count if charged else 0, request, day)
         if pending:
             return {"score": None, "pending": pending, **asker.left()}
         raise
     except Exception:
         if charged:
-            asker.refund(count, request)
+            asker.refund(count, request, day)
         raise
     pendings = []
     try:
@@ -455,19 +497,22 @@ def _scored(asker, anchor, service, query: tuple, count: int, call, unscored, re
                         row["note"] = pending.get("message") or row["note"]
     except Exception:
         if charged:
-            asker.refund(count - asker.kept(pendings), request)
+            asker.refund(count - asker.kept(pendings), request, day)
         raise
+    back = unscored(found) - asker.kept(pendings)
+    if not charged:
+        left -= asker.pay_rest(count - back, request, day)
+    elif back:
+        asker.refund(back, request, day, count - back)
+        left += back
     duos = _duos(remember, found, me, service)
     asker.keep(query[0], request, found, duos, me)
-    back = unscored(found) - asker.kept(pendings) if charged else 0
-    if back:
-        asker.refund(back)
     if charged and duos:
         try:
             get_accounts().remember([public(duo) for duo in duos])
         except Exception:
             logger.exception("could not remember the duo")
-    return {**found, **asker.left(left + back)}
+    return {**found, **asker.left(left)}
 
 
 _unstamped = False
@@ -489,12 +534,12 @@ def _visitor(request: Request) -> str:
 
 
 def _visitor_pair(visitor: str, a: str | None, b: str, a_position: str | None, b_position: str | None) -> dict:
-    query = ("pair", a, b, a_position, b_position)
+    query, customs = ("pair", a, b, a_position, b_position), _Customs(get_stored_customs)
 
     def check() -> dict:
-        return _visited(visitor, a, query, 1, lambda me, service: service.pair_score(me, b, a_position, b_position, details=False, customs=_stored_customs_between), remember=_remember_pair)
+        return _visited(visitor, a, query, 1, lambda me, service: service.pair_score(me, b, a_position, b_position, details=False, customs=customs), remember=_remember_pair)
 
-    return _saved_pair(visitor, query, check)
+    return _saved_pair(visitor, query, check, customs=customs)
 
 
 def _unscored_friends(found: dict) -> int:
@@ -592,14 +637,15 @@ def _public_routes(app: FastAPI) -> None:
         b_position: str | None = Query(None, max_length=POSITION),
         x_auth: str | None = Header(None),
     ):
+        _readable((b,), (a_position, b_position))
         if not x_auth:
             return _handle(lambda: _visitor_pair(_visitor(request), a, b, a_position, b_position))
-        query = ("pair", b, a_position, b_position)
+        query, customs = ("pair", b, a_position, b_position), _Customs(get_customs)
 
         def check() -> dict:
-            return _metered(x_auth, query, 1, lambda me, service: service.pair_score(me, b, a_position, b_position, details=False, customs=_customs_between), remember=_remember_pair, name=a)
+            return _metered(x_auth, query, 1, lambda me, service: service.pair_score(me, b, a_position, b_position, details=False, customs=customs), remember=_remember_pair, name=a)
 
-        return _handle(lambda: _shared_pair(x_auth, query, check, a))
+        return _handle(lambda: _shared_pair(x_auth, query, check, a, customs))
 
     @app.get("/api/shared/{share}")
     def shared(share: str = Path(max_length=SHARE_ID), x_auth: str | None = Header(None)):
@@ -624,7 +670,7 @@ def _public_routes(app: FastAPI) -> None:
                     me,
                     ("friends", me, me_position, *names),
                     len(friends),
-                    lambda anchor, service: service.friends(anchor, friends, me_position, details=False, customs=_stored_customs_between),
+                    lambda anchor, service: service.friends(anchor, friends, me_position, details=False, customs=_Customs(get_stored_customs)),
                     _unscored_friends,
                     remember=_remember_friends,
                 )
@@ -634,7 +680,7 @@ def _public_routes(app: FastAPI) -> None:
                 x_auth,
                 ("friends", me_position, *names),
                 len(friends),
-                lambda anchor, service: service.friends(anchor, friends, me_position, details=False, customs=_customs_between),
+                lambda anchor, service: service.friends(anchor, friends, me_position, details=False, customs=_Customs(get_customs)),
                 _unscored_friends,
                 remember=_remember_friends,
                 name=me,
@@ -656,31 +702,37 @@ def _local_routes(app: FastAPI) -> None:
     @app.get("/api/players/{query}")
     def player(query: str):
         service = _ready()
+        _readable((query,))
         return _handle(lambda: service.player_report(query))
 
     @app.get("/api/partners/{query}")
     def partners(query: str, limit: int = Query(10, ge=1, le=50)):
         service = _ready()
+        _readable((query,))
         return _handle(lambda: service.best_partners(query, limit=limit))
 
     @app.get("/api/pair")
     def pair(a: str, b: str, a_position: str | None = None, b_position: str | None = None):
         service = _ready()
+        _readable((a, b), (a_position, b_position))
         return _handle(lambda: service.pair_score(a, b, a_position, b_position))
 
     @app.get("/api/friends")
     def friends(me: str, friends: list[str] = Query(...), me_position: str | None = None):
         service = _ready()
+        _readable((me,))
         return _handle(lambda: service.friends(me, friends, me_position))
 
     @app.post("/api/team")
     def team(request: TeamRequest):
         service = _ready()
+        _readable(request.players)
         return _handle(lambda: service.team_report(request.players))
 
     @app.post("/api/lineup")
     def lineup(request: LineupRequest):
         service = _ready()
+        _readable(request.players.values(), request.players)
         return _handle(lambda: service.lineup(request.players))
 
     @app.get("/api/outsider/{riot_id}")

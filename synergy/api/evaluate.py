@@ -1,20 +1,25 @@
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from ..ml.evaluated import FRESH_SECONDS
-from .accounts import DAY, RIOT_BUSY, VISITOR, LinkError, QuotaExceeded, RateLimited, RiotBusy, RiotUnavailable, riot_id_of
+from .accounts import DAY, RIOT_BUSY, VISITOR, LinkError, NotFound, QuotaExceeded, RateLimited, RiotBusy, RiotRefused, RiotUnavailable, riot_id_of
 
 EVAL = "eval"
 NAMES = "evalname"
+UNKNOWN_NAMES = "evalunknown"
 STORE = "evaluated"
 JOBS = "history"
 REQUESTED, RUNNING, READY, FAILED = "requested", "running", "ready", "failed"
 PLAYER, SYSTEM = "player", "system"
-UNDER_WAY = (REQUESTED, RUNNING, READY)
+WAITING = (REQUESTED, RUNNING)
 GAMES = 50
 STALE_SECONDS = 1800
 KEEP_DAYS = 14
+UNKNOWN_SECONDS = 600
+DAILY_MISSES = 20
+RACES = 5
 GIB = 1024**3
+METRIC_DAYS = 3
 SYSTEM_PROBLEM = "We hit a problem pulling {name}'s games. Try again."
 NOT_STARTED = "We couldn't start pulling {name}'s games. Try again later."
 RUN_FIELDS = ("pk", "sk", "task", "error", "kind")
@@ -30,13 +35,18 @@ class Refunded(LinkError):
 
 
 class Progress:
-    def __init__(self, table, puuid: str, clock=time.time, owner: str | None = None):
+    def __init__(self, table, puuid: str, clock=time.time, owner: str | None = None, guarded: bool = False):
         self.table, self.puuid, self.clock, self.owner = table, puuid, clock, owner
         self.state = table.get(EVAL, puuid) or {}
+        self.guarded = guarded and bool(self.state)
 
     def write(self, **changes) -> None:
+        before = unchanged(self.state)
         self.state = {**self.state, **changes, "updated": int(self.clock())}
-        if self.owner is None:
+        if self.guarded:
+            if not self.table.put_if(EVAL, self.puuid, self.state, before):
+                raise Superseded(self.puuid)
+        elif self.owner is None:
             self.table.put(EVAL, self.puuid, self.state)
         elif not self.table.put_if(EVAL, self.puuid, self.state, {"task": self.owner}):
             raise Superseded(self.puuid)
@@ -62,9 +72,16 @@ def unchanged(state: dict) -> dict:
     return {name: state.get(name) for name in ("status", "updated", "task")}
 
 
+def last_ready(state: dict | None) -> dict:
+    state = state or {}
+    if state.get("status") == READY:
+        return {"served": int(state.get("finished") or 0), "served_until": int(state.get("expires") or 0)}
+    return {name: state[name] for name in ("served", "served_until") if name in state}
+
+
 def queued_state(state: dict, now: int, drop: tuple[str, ...] = (), **changes) -> dict:
     kept = {name: value for name, value in state.items() if name not in RUN_FIELDS and name not in drop}
-    return {**kept, "status": REQUESTED, "step": "queued", "updated": now, **changes}
+    return {**kept, **last_ready(state), "status": REQUESTED, "step": "queued", "updated": now, **changes}
 
 
 def counters(user: str, day: str) -> tuple[str, str]:
@@ -103,29 +120,44 @@ def fail_evaluation(table, puuid: str, message: str, kind: str, clock=time.time,
     return True
 
 
+def fail_waiting(table, puuid: str, message: str, kind: str, clock=time.time) -> bool:
+    for _ in range(RACES):
+        state = table.get(EVAL, puuid) or {}
+        if state.get("status") not in WAITING or state.get("task"):
+            return False
+        if fail_evaluation(table, puuid, message, kind, clock, unchanged(state)):
+            return True
+    return False
+
+
 def name_key(riot_id: str) -> str:
     return " ".join(str(riot_id).split()).lower()
 
 
-def store_size(settings, table) -> int:
-    import datetime
+def written_key(day: str) -> str:
+    return f"bytes#{day}"
 
-    import boto3
 
+def store_size(settings, table, client=None, clock=time.time) -> int:
+    if client is None:
+        import boto3
+
+        client = boto3.client("cloudwatch")
     bucket = settings.evaluated_store.removeprefix("s3://").split("/", 1)[0]
-    now = datetime.datetime.now(datetime.timezone.utc)
-    found = boto3.client("cloudwatch").get_metric_statistics(
+    now = datetime.fromtimestamp(clock(), timezone.utc)
+    found = client.get_metric_statistics(
         Namespace="AWS/S3",
         MetricName="BucketSizeBytes",
         Dimensions=[{"Name": "BucketName", "Value": bucket}, {"Name": "StorageType", "Value": "StandardStorage"}],
-        StartTime=now - datetime.timedelta(days=3),
+        StartTime=now - timedelta(days=METRIC_DAYS),
         EndTime=now,
         Period=86400,
         Statistics=["Maximum"],
     )
-    measured = max((point["Maximum"] for point in found.get("Datapoints", [])), default=0.0)
-    recent = table.get(STORE, "bytes") or {}
-    return int(measured) + int(recent.get("used", 0))
+    measured = max(found.get("Datapoints", []), key=lambda point: point["Timestamp"], default=None)
+    days = [day_of(clock() - back * DAY) for back in range(METRIC_DAYS + 1)]
+    recent = [day for day in days if measured is None or day >= day_of(measured["Timestamp"].timestamp())]
+    return int(measured["Maximum"] if measured else 0) + sum(int((table.get(STORE, written_key(day)) or {}).get("used", 0)) for day in recent)
 
 
 def shape(state: dict | None, riot_id: str, message: str | None = None) -> dict:
@@ -194,8 +226,10 @@ class Evaluations:
         state = self.lookup(riot_id)
         name = state.get("riot_id", riot_id) if state else riot_id
         self._held(state, riot_id, again=True)
-        if latest_game is not None and int(self.clock()) - int(latest_game) < FRESH_SECONDS:
-            when = datetime.fromtimestamp(int(latest_game) + FRESH_SECONDS, timezone.utc)
+        pulled = int(state.get("finished") or 0) if state and state.get("status") == READY else 0
+        held_until = max(pulled + DAY, 0 if latest_game is None else int(latest_game) + FRESH_SECONDS)
+        if int(self.clock()) < held_until:
+            when = datetime.fromtimestamp(held_until, timezone.utc)
             raise LinkError(f"We already have {name}'s games from the last two weeks. New games can be pulled after {when:%B} {when.day}.")
         self.request(user, riot_id, again=True)
 
@@ -203,41 +237,55 @@ class Evaluations:
     def _visiting(user: str) -> bool:
         return user.startswith(f"{VISITOR}#")
 
-    def _allowance(self, user: str) -> tuple[str, int, str, int, str]:
-        mine, pool = counters(user, self.day())
+    def _allowance(self, user: str, day: str) -> tuple[str, int, str, int, str]:
+        mine, pool = counters(user, day)
         if self._visiting(user):
             return mine, self.per_visitor, pool, self.visitors_daily, "Sign in for more."
         return mine, self.per_user, pool, self.daily, "Try again tomorrow."
 
-    def _give_back(self, user: str, expires: int, day: bool) -> None:
-        mine, each, pool, total, _ = self._allowance(user)
-        self.table.add(mine, f"evals#{self.day()}", -1, each + 1, expires)
-        if day:
+    def _give_back(self, user: str, day: str, expires: int, shared: bool) -> None:
+        mine, each, pool, total, _ = self._allowance(user, day)
+        self.table.add(mine, f"evals#{day}", -1, each + 1, expires)
+        if shared:
             self.table.add(EVAL, pool, -1, total + 1, expires)
+
+    def _known_missing(self, riot_id: str) -> None:
+        found = self.table.get(UNKNOWN_NAMES, name_key(riot_id))
+        if found and int(found["expires"]) > int(self.clock()):
+            raise NotFound(found["error"])
+
+    def _missed(self, mine: str, day: str, riot_id: str, refused: RiotRefused, now: int) -> None:
+        self.table.put(UNKNOWN_NAMES, name_key(riot_id), {"error": str(refused), "expires": now + UNKNOWN_SECONDS})
+        self.table.add(mine, f"misses#{day}", 1, 1 << 62, now + 2 * DAY)
 
     def request(self, user: str, riot_id: str, again: bool = False):
         riot_id = riot_id_of(riot_id)
+        self._known_missing(riot_id)
         if self.store_size() >= self.cap_bytes:
             raise LinkError("Our game store is full right now. Try again tomorrow.")
-        mine, each, pool, total, after = self._allowance(user)
-        expires = int(self.clock()) + 2 * DAY
-        if self.table.add(mine, f"evals#{self.day()}", 1, each, expires) is None:
+        now = int(self.clock())
+        day, expires = day_of(now), now + 2 * DAY
+        mine, each, pool, total, after = self._allowance(user, day)
+        missed = int((self.table.get(mine, f"misses#{day}") or {}).get("used", 0)) >= DAILY_MISSES
+        if missed or self.table.add(mine, f"evals#{day}", 1, each, expires) is None:
             raise QuotaExceeded(f"You can ask for {each} new players a day. {after}")
         if self.table.add(EVAL, pool, 1, total, expires) is None:
-            self._give_back(user, expires, day=False)
+            self._give_back(user, day, expires, shared=False)
             raise LinkError(f"We've pulled as many new players as we can today. {after}")
         try:
-            name = self._start(user, riot_id, again)
+            name = self._start(user, riot_id, again, now)
         except Refunded:
             raise
-        except Exception:
-            self._give_back(user, expires, day=True)
+        except Exception as problem:
+            self._give_back(user, day, expires, shared=True)
+            if isinstance(problem, RiotRefused):
+                self._missed(mine, day, riot_id, problem, now)
             raise
         if again:
             raise LinkError(f"We're pulling {name}'s newest games now. Check back in about 10 minutes.")
         raise LinkError(f"We don't know {name} yet. We're pulling their last {GAMES} ranked games now. Check back in about 10 minutes.")
 
-    def _start(self, user: str, riot_id: str, again: bool) -> str:
+    def _start(self, user: str, riot_id: str, again: bool, now: int) -> str:
         visiting = self._visiting(user)
         if visiting and not self.visitor_budget(1):
             raise RiotBusy(RIOT_BUSY)
@@ -251,12 +299,12 @@ class Evaluations:
             raise
         puuid = account["puuid"]
         name = f"{account.get('gameName', riot_id.partition('#')[0])}#{account.get('tagLine', riot_id.partition('#')[2])}"
-        now = int(self.clock())
         self.table.put(NAMES, name_key(name), {"puuid": puuid, "expires": now + self.keep_days * DAY})
         if name_key(name) != name_key(riot_id):
             self.table.put(NAMES, name_key(riot_id), {"puuid": puuid, "expires": now + self.keep_days * DAY})
-        self._held(self.status(puuid), name, again)
-        state = {"status": REQUESTED, "riot_id": name, "started": now, "updated": now, "expires": now + self.keep_days * DAY, "by": user}
+        before = self.status(puuid)
+        self._held(before, name, again)
+        state = {**last_ready(before), "status": REQUESTED, "riot_id": name, "started": now, "updated": now, "expires": now + self.keep_days * DAY, "by": user}
         self.table.put(EVAL, puuid, state)
         if self.launch is not None:
             try:

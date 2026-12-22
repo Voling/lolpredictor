@@ -1,4 +1,4 @@
-from synergy.api.shares import SHARE_DAYS, Shares, code_version, pair_puuids, query_key, stamp
+from synergy.api.shares import SHARE_DAYS, Shares, code_version, pair_puuids, pulled_since, query_key, stamp
 
 START = 1_790_000_000
 
@@ -56,15 +56,29 @@ def test_a_link_lapses_after_its_days_and_an_unknown_link_finds_nothing():
 
 def test_the_version_stamp_changes_when_new_games_are_pulled():
     # given
-    ready = {"status": "ready", "started": 100, "finished": 160}
-    pulling = {"status": "requested", "started": 900}
+    ready = {"status": "ready", "started": 100, "finished": 160, "expires": 2000}
+    first = {"status": "requested", "started": 900}
+    again = {"status": "failed", "started": 900, "served": 160, "served_until": 2000}
 
     # when
-    stamps = [stamp(None), stamp(ready), stamp(pulling), stamp({"status": "ready", "started": 100})]
+    stamps = [stamp(state, 1000) for state in (None, ready, first, again, {"status": "ready", "started": 100, "expires": 2000})]
+    gone = [stamp(ready, 2000), stamp(again, 2000)]
 
     # then
-    assert stamps == ["", "ready@160", "requested@900", "ready@100"]
+    assert stamps == ["", "ready@160", "", "ready@160", "ready@100"] and gone == ["", ""]
     assert query_key(("pair", "A#NA1", None)) == query_key(("PAIR", " a#na1 ", ""))
+
+
+def test_only_a_newer_finished_pull_counts_as_new_games_and_old_stamps_still_read():
+    # given
+    then = {"a": "ready@100", "b": "", "c": "requested@900", "d": "failed@50"}
+
+    # when
+    same = pulled_since(then, {"a": "", "b": "", "c": "", "d": ""})
+    newer = pulled_since(then, {"a": "ready@101", "b": "ready@1", "c": "ready@950", "d": ""})
+
+    # then
+    assert same == [] and newer == ["a", "b", "c"]
 
 
 def test_the_code_version_moves_with_python_sources_and_nothing_else(tmp_path):

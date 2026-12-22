@@ -15,9 +15,16 @@ def bucket_of(store: str) -> str:
     return store.removeprefix("s3://").split("/", 1)[0]
 
 
+def _pointer(client, bucket: str) -> dict:
+    found = client.get_object(Bucket=bucket, Key="current.json")
+    pointer = {"run": str(json.loads(found["Body"].read())["run"])}
+    if found.get("LastModified") is not None:
+        pointer["since"] = found["LastModified"].timestamp()
+    return pointer
+
+
 def current_run(client, bucket: str) -> str:
-    body = client.get_object(Bucket=bucket, Key="current.json")["Body"].read()
-    return str(json.loads(body)["run"])
+    return _pointer(client, bucket)["run"]
 
 
 def _listed(client, bucket: str, prefix: str) -> dict[str, int]:
@@ -57,7 +64,8 @@ def fetch_run(settings: Settings, client=None) -> str:
         client = boto3.client("s3")
     bucket = bucket_of(settings.model_store)
     clock = time.time()
-    run = current_run(client, bucket)
+    pointer = _pointer(client, bucket)
+    run = pointer["run"]
     wanted = _wanted(client, bucket, run)
     copied = 0
     for key, size in wanted.items():
@@ -70,6 +78,8 @@ def fetch_run(settings: Settings, client=None) -> str:
         scratch.replace(target)
         copied += 1
     settings.pointer_path.parent.mkdir(parents=True, exist_ok=True)
-    settings.pointer_path.write_text(json.dumps({"run": run}), encoding="utf-8")
+    scratch = settings.pointer_path.with_suffix(".tmp")
+    scratch.write_text(json.dumps(pointer), encoding="utf-8")
+    scratch.replace(settings.pointer_path)
     logger.info("run %s ready from %s, %d of %d files copied in %.1fs", run, bucket, copied, len(wanted), time.time() - clock)
     return run

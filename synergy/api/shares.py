@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from .accounts import DAY
+from .evaluate import READY, last_ready
 from .history import _plain
 
 SHARE = "share"
@@ -18,10 +19,18 @@ def query_key(query: tuple) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:40]
 
 
-def stamp(state: dict | None) -> str:
-    if not state:
+def stamp(state: dict | None, now: float = 0.0) -> str:
+    held = last_ready(state)
+    if not held or held.get("served_until", 0) <= now:
         return ""
-    return f"{state.get('status')}@{int(state.get('finished') or state.get('started') or 0)}"
+    return f"{READY}@{held['served'] or int(state.get('started') or 0)}"
+
+
+def pulled_since(then: dict, now: dict) -> list[str]:
+    def finished(stamps: dict, puuid: str) -> int:
+        return int(str(stamps.get(puuid) or "").partition("@")[2] or 0)
+
+    return [puuid for puuid in now if finished(now, puuid) > finished(then, puuid)]
 
 
 def code_version(root: str | Path) -> str:

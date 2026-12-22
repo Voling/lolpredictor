@@ -1,7 +1,12 @@
+from datetime import datetime, timezone
+
 import pytest
 
 from synergy.api.accounts import RIOT_DOWN, LinkError, LocalTable, QuotaExceeded, RateLimited, RiotBusy, RiotUnavailable
-from synergy.api.evaluate import EVAL, FAILED, NAMES, PLAYER, READY, REQUESTED, SYSTEM, SYSTEM_PROBLEM, Evaluations, Progress, fail_evaluation, shape
+from synergy.api.downloads import NoGames
+from synergy.api.evaluate import EVAL, FAILED, NAMES, PLAYER, READY, REQUESTED, RUNNING, STORE, SYSTEM, SYSTEM_PROBLEM, Evaluations, Progress, day_of, fail_evaluation, last_ready, shape, store_size, written_key
+from synergy.config import Settings
+from synergy.worker import claim, settle
 
 START = 1_790_000_000.0
 
@@ -362,3 +367,96 @@ def test_progress_is_stored_as_counts_and_the_percent_is_worked_out_when_read():
     assert "percent" not in middle and shape(middle, "Me#NA1")["percent"] == 25 and middle["riot_id"] == "Me#NA1"
     assert late["step"] == "embedding" and late["percent"] == 92 and done["percent"] == 100
     assert table.get(EVAL, "me")["updated"] == int(START)
+
+
+def _ready(evaluations, **changes):
+    evaluations.table.put(NAMES, "a#na1", {"puuid": "puuid-a"})
+    evaluations.table.put(EVAL, "puuid-a", {"status": READY, "riot_id": "a#NA1", "started": int(START) - 100, "finished": int(START) - 50, "expires": int(START) + 500, "run": "r1", **changes})
+
+
+def test_a_refresh_keeps_the_last_ready_result_through_a_run_that_fails_and_a_later_one_replaces_it():
+    # given
+    now = {"t": START + 2 * 86400}
+    evaluations = _evaluations(clock=lambda: now["t"], daily=10, per_user=10)
+    _ready(evaluations, expires=int(now["t"]) + 9000)
+    table = evaluations.table
+    until = {"served": int(START) - 50, "served_until": int(now["t"]) + 9000}
+
+    # when
+    with pytest.raises(LinkError):
+        evaluations.refresh("user-1", "a#na1")
+    asked = table.get(EVAL, "puuid-a")
+    claimed = claim(table, "puuid-a", "task-a", 600, lambda: now["t"])
+    settle(table, "puuid-a", "task-a", NoGames("none"), Settings(), None, lambda: now["t"])
+    failed = table.get(EVAL, "puuid-a")
+    with pytest.raises(LinkError):
+        evaluations.refresh("user-1", "a#na1")
+    again = table.get(EVAL, "puuid-a")
+    Progress(table, "puuid-a", lambda: now["t"]).write(status=READY, finished=int(now["t"]), expires=int(now["t"]) + 14 * 86400)
+
+    # then
+    assert [state["status"] for state in (asked, claimed, failed, again)] == [REQUESTED, RUNNING, FAILED, REQUESTED]
+    assert all(last_ready(state) == until for state in (asked, claimed, failed, again))
+    assert last_ready(table.get(EVAL, "puuid-a")) == {"served": int(now["t"]), "served_until": int(now["t"]) + 14 * 86400}
+
+
+def test_a_player_pulled_within_a_day_is_not_pulled_again_however_old_their_newest_game():
+    # given
+    now = {"t": START}
+    evaluations = _evaluations(clock=lambda: now["t"], daily=10, per_user=10)
+    _ready(evaluations)
+
+    # when
+    with pytest.raises(LinkError) as early:
+        evaluations.refresh("user-1", "a#na1", latest_game=int(START) - 90 * 86400)
+    now["t"] += 86400
+    with pytest.raises(LinkError) as later:
+        evaluations.refresh("user-1", "a#na1", latest_game=int(START) - 90 * 86400)
+
+    # then
+    assert "from the last two weeks. New games can be pulled after September 22" in str(early.value) and "newest games" in str(later.value)
+    assert evaluations.table.get("user#user-1", f"evals#{evaluations.day()}")["used"] == 1
+
+
+def test_a_request_refused_after_midnight_gives_back_the_day_it_took():
+    # given
+    midnight = START - START % 86400 + 86400
+    now = {"t": midnight - 1}
+    evaluations = _evaluations(clock=lambda: now["t"])
+    day = evaluations.day()
+
+    def slow(riot_id):
+        now["t"] = midnight + 1
+        raise LinkError("Riot is out.")
+
+    evaluations.riot.account = slow
+
+    # when
+    with pytest.raises(LinkError):
+        evaluations.refuse("user-1", "a#na1")
+
+    # then
+    table = evaluations.table
+    assert table.get("user#user-1", f"evals#{day}")["used"] == 0 and table.get(EVAL, f"day#{day}")["used"] == 0
+    assert table.get("user#user-1", f"evals#{evaluations.day()}") is None and table.get(EVAL, f"day#{evaluations.day()}") is None
+
+
+def test_the_store_counts_only_the_days_its_size_metric_does_not_cover_yet():
+    # given
+    table, points = LocalTable(), []
+    for back in range(6):
+        table.add(STORE, written_key(day_of(START - back * 86400)), 10**back, 1 << 62, 0)
+
+    class _Metrics:
+        def get_metric_statistics(self, **request):
+            return {"Datapoints": points}
+
+    settings = Settings(evaluated_store="s3://evaluated")
+
+    # when
+    blind = store_size(settings, table, _Metrics(), lambda: START)
+    points += [{"Timestamp": datetime.fromtimestamp(START - back * 86400, timezone.utc), "Maximum": size} for back, size in ((1, 5000.0), (2, 9000.0))]
+    measured = store_size(settings, table, _Metrics(), lambda: START)
+
+    # then
+    assert blind == 1111 and measured == 5011
