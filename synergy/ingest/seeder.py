@@ -5,9 +5,9 @@ from dataclasses import dataclass, field
 
 from ..config import Settings, get_settings
 from ..ranks import pick_solo_entry, rank_fields, rank_to_lp
-from ..riot.client import NotFound, RiotApiError, RiotClient, Unauthorized
+from ..riot.client import NotFound, RateLimited, RiotApiError, RiotClient, Unauthorized
 from ..riot.routing import split_riot_id
-from .store import Store
+from .store import UNREADABLE, Store
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ class Seeder:
         for tier in tiers:
             try:
                 league = await self.client.apex_league(tier)
-            except Unauthorized:
+            except (Unauthorized, RateLimited):
                 raise
             except (NotFound, RiotApiError) as exc:
                 self.report.errors.append(f"leaderboard {tier}: {exc}")
@@ -108,8 +108,13 @@ class Seeder:
         return self.client.request_count
 
     def _crawl_budget_left(self) -> int:
-        ceiling = self.settings.max_requests - self.settings.identify_reserve
-        return ceiling - self._spent()
+        budget = self.settings.max_requests
+        return budget - min(self.settings.identify_reserve, budget // 2) - self._spent()
+
+    def _out_of_room(self) -> bool:
+        if self.report.matches_added >= self.settings.max_matches:
+            return True
+        return self._crawl_budget_left() <= 2 * max(self.settings.concurrency, 1)
 
     def _budget_left(self) -> int:
         return self.settings.max_requests - self._spent()
@@ -118,40 +123,61 @@ class Seeder:
         try:
             entries = await self.client.league_entries(puuid)
         except NotFound:
+            self.store.upsert_player(puuid, rank_checked_at=datetime.now(timezone.utc))
             return None
+        checked = datetime.now(timezone.utc)
         entry = pick_solo_entry(entries)
         if entry is None:
-            self.store.upsert_player(puuid, tier=None, in_scope=False)
+            self.store.upsert_player(
+                puuid, tier=None, division=None, league_points=None, lp_value=None, in_scope=False, rank_checked_at=checked
+            )
             return None
         fields = rank_fields(entry, self.settings.tier_floor, self.settings.tier_ceiling)
-        self.store.upsert_player(puuid, **fields)
+        self.store.upsert_player(puuid, **fields, rank_checked_at=checked)
         return fields
 
-    async def _identify(self, puuid: str) -> None:
+    async def _identify(self, puuid: str) -> bool:
         player = self.store.get_player(puuid)
         if player and player.get("game_name"):
-            return
+            return True
         try:
             account = await self.client.account_by_puuid(puuid)
-        except (NotFound, Unauthorized):
-            return
+        except NotFound:
+            return False
         self.store.upsert_player(
             puuid, game_name=account.get("gameName"), tag_line=account.get("tagLine")
         )
+        return bool(account.get("gameName"))
 
-    async def _ingest_match(self, match_id: str, depth: int) -> None:
-        if not self.store.has_match(match_id):
-            match = await self.client.match(match_id)
-            info = match.get("info", {})
-            if info.get("queueId") != self.settings.queue_id:
+    def _on_disk(self, load, match_id: str) -> dict | None:
+        try:
+            return load(match_id)
+        except FileNotFoundError:
+            return None
+        except UNREADABLE as exc:
+            logger.warning("downloading %s again: %s", match_id, exc)
+            return None
+
+    def _wanted(self, match: dict) -> bool:
+        info = match.get("info", {})
+        if info.get("queueId") != self.settings.queue_id:
+            return False
+        return int(info.get("gameDuration", 0)) >= MIN_DURATION_SECONDS
+
+    async def _ingest_match(self, match_id: str, depth: int, stored: dict[str, bool]) -> None:
+        match = self._on_disk(self.store.load_match, match_id)
+        if match is None or match_id not in stored:
+            if match is None:
+                match = await self.client.match(match_id)
+            if not self._wanted(match) or self.store.save_match(match) is False:
+                self.store.reject_match(match_id)
                 return
-            if int(info.get("gameDuration", 0)) < MIN_DURATION_SECONDS:
-                return
-            self.store.save_match(match)
             self.report.matches_added += 1
-        else:
-            match = self.store.load_match(match_id)
-        if self.settings.fetch_timelines and not self.store.has_timeline(match_id):
+        framed = stored.get(match_id, False)
+        timeline = None if framed else self._on_disk(self.store.load_timeline, match_id)
+        if timeline is not None:
+            self.store.ingest_timeline(match_id, timeline)
+        elif self.settings.fetch_timelines and not (framed and self.store.has_timeline(match_id)):
             try:
                 timeline = await self.client.timeline(match_id)
                 self.store.save_timeline(match_id, timeline)
@@ -173,11 +199,13 @@ class Seeder:
             return None
         return int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
 
-    async def _match_ids(self, puuid: str) -> list[str]:
+    async def _match_ids(self, puuid: str) -> tuple[list[str], bool]:
         wanted = self.settings.matches_per_player
         collected: list[str] = []
         since = self._since()
-        while len(collected) < wanted and self._crawl_budget_left() > 2:
+        while len(collected) < wanted:
+            if self._out_of_room():
+                return collected, False
             page = await self.client.match_ids(
                 puuid,
                 count=min(100, wanted - len(collected)),
@@ -188,7 +216,7 @@ class Seeder:
             collected.extend(page)
             if len(page) < 100:
                 break
-        return collected
+        return collected, True
 
     async def _crawl_player(self, puuid: str, depth: int) -> None:
         known = self.store.get_player(puuid) if depth == 0 else None
@@ -202,91 +230,97 @@ class Seeder:
             return
         await self._identify(puuid)
         try:
-            ids = await self._match_ids(puuid)
+            ids, finished = await self._match_ids(puuid)
         except NotFound:
             self.store.mark_frontier(puuid, "error")
             return
-        pending = [match_id for match_id in ids if not self.store.has_match(match_id)]
-        pending += [match_id for match_id in ids if match_id not in pending]
+        rejected = self.store.rejected_matches(ids)
+        ids = [match_id for match_id in ids if match_id not in rejected]
+        stored = self.store.stored_matches(ids)
+        pending = [match_id for match_id in ids if match_id not in stored]
+        pending += [match_id for match_id in ids if match_id in stored]
+        failed = False
         width = max(self.settings.concurrency, 1)
         for start in range(0, len(pending), width):
-            if self.report.matches_added >= self.settings.max_matches:
-                break
-            if self._crawl_budget_left() <= 2 * width:
+            if self._out_of_room():
+                finished = False
                 break
             chunk = pending[start : start + width]
             results = await asyncio.gather(
-                *(self._ingest_match(match_id, depth) for match_id in chunk), return_exceptions=True
+                *(self._ingest_match(match_id, depth, stored) for match_id in chunk), return_exceptions=True
             )
             for match_id, outcome in zip(chunk, results):
-                if isinstance(outcome, Unauthorized):
+                if isinstance(outcome, (Unauthorized, RateLimited)):
                     raise outcome
                 if isinstance(outcome, BaseException):
                     self.report.errors.append(f"{match_id}: {outcome}")
+                    failed = True
+        self.report.players_crawled += 1
+        if failed or not finished:
+            self.store.mark_frontier(puuid, "error" if failed else "pending")
+            return
         self.store.mark_frontier(puuid, "done")
         self.store.upsert_player(puuid, crawled_at=datetime.now(timezone.utc))
-        self.report.players_crawled += 1
+
+    async def _visit(self, puuid: str, depth: int) -> bool:
+        try:
+            await self._crawl_player(puuid, depth)
+        except (Unauthorized, RateLimited) as exc:
+            self.report.errors.append(str(exc))
+            return False
+        except Exception as exc:
+            logger.warning("crawl failed for %s: %s", puuid, exc, exc_info=True)
+            self.report.errors.append(f"{puuid}: {exc}")
+            self.store.mark_frontier(puuid, "error")
+        logger.info(
+            "crawled=%s matches=%s timelines=%s requests=%s",
+            self.report.players_crawled,
+            self.report.matches_added,
+            self.report.timelines_added,
+            self.client.request_count,
+        )
+        return True
 
     async def run(self, riot_id: str | None = None, leaderboard: bool = False) -> CrawlReport:
         self.store.reset_active()
-        seeded = None
+        self.store.retry_errors()
+        going = True
         if leaderboard:
             self.report.leaderboard = await self.seed_leaderboard()
         else:
             seeded = await self.seed(riot_id)
-        if seeded is not None:
             self.store.mark_frontier(seeded, "active")
-            try:
-                await self._crawl_player(seeded, 0)
-            except Unauthorized as exc:
-                self.report.errors.append(str(exc))
-                return self.report
-        while True:
-            if self.report.matches_added >= self.settings.max_matches:
-                break
+            going = await self._visit(seeded, 0)
+        while going:
             if self.report.players_crawled >= self.settings.max_players:
                 break
-            if self._crawl_budget_left() <= 4:
-                logger.info("crawl budget spent, stopping at %s requests", self._spent())
+            if self._out_of_room():
+                logger.info("stopping at %s matches and %s requests", self.report.matches_added, self._spent())
                 break
             batch = self.store.pop_frontier(1)
             if not batch:
                 break
-            entry = batch[0]
-            try:
-                await self._crawl_player(entry["puuid"], int(entry["depth"] or 0))
-            except Unauthorized as exc:
-                self.report.errors.append(str(exc))
-                break
-            except Exception as exc:
-                logger.warning("crawl failed for %s: %s", entry["puuid"], exc, exc_info=True)
-                self.report.errors.append(f"{entry['puuid']}: {exc}")
-                self.store.mark_frontier(entry["puuid"], "error")
-            logger.info(
-                "crawled=%s matches=%s timelines=%s requests=%s",
-                self.report.players_crawled,
-                self.report.matches_added,
-                self.report.timelines_added,
-                self.client.request_count,
-            )
-        await self._identify_pass()
+            going = await self._visit(batch[0]["puuid"], int(batch[0]["depth"] or 0))
+        await self._identify_pass(ask=going)
         self.report.requests = self.client.request_count
         self.report.budget = self.settings.max_requests
         return self.report
 
-    async def _identify_pass(self) -> None:
+    async def _identify_pass(self, ask: bool = True) -> None:
         self.report.players_identified += self.store.backfill_identities()
+        if not ask:
+            return
         for puuid in self.store.unnamed_players(self.settings.min_profile_games):
             if self._budget_left() <= 1:
                 break
             try:
-                await self._identify(puuid)
-            except Unauthorized:
+                named = await self._identify(puuid)
+            except (Unauthorized, RateLimited):
                 break
             except Exception as exc:
                 self.report.errors.append(f"identify {puuid}: {exc}")
                 continue
-            self.report.players_identified += 1
+            self.report.players_identified += named
 
 
 async def refresh_ranks(settings: Settings | None = None, min_games: int = 1) -> dict:
@@ -300,7 +334,7 @@ async def refresh_ranks(settings: Settings | None = None, min_games: int = 1) ->
                     break
                 try:
                     fields = await seeder._refresh_rank(puuid)
-                except Unauthorized:
+                except (Unauthorized, RateLimited):
                     break
                 except Exception:
                     failed += 1
