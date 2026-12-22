@@ -70,7 +70,7 @@ export default function AccountPage() {
       <h1>Account</h1>
       <p className="sub">Your account</p>
       {!account.enabled && <div className="gate"><strong>Accounts are off here.</strong>They only work on the live site.</div>}
-      {account.enabled && account.loading && <p className="sub">Checking your account…</p>}
+      {account.enabled && account.loading && <p className="sub" role="status">Checking your account…</p>}
       {account.enabled && !account.loading && !account.signedIn && (
         <>
           <p>Sign in or create an account to save your checks. You can check duos without one.</p>
@@ -78,7 +78,7 @@ export default function AccountPage() {
         </>
       )}
       {account.error && (
-        <div className="gate">
+        <div className="gate" role="alert">
           <strong>Can&apos;t load your account.</strong>
           {account.error}
           <p>{account.signedIn ? <button type="button" onClick={() => signOut()}>Sign out</button> : <button type="button" onClick={() => signIn("/account/")}>Sign in</button>}</p>
@@ -107,7 +107,7 @@ export default function AccountPage() {
           <p><button type="button" onClick={() => signOut()}>Sign out</button></p>
         </>
       )}
-      {problem && <div className="gate"><strong>That didn&apos;t work.</strong>{problem}</div>}
+      {problem && <div className="gate" role="alert"><strong>That didn&apos;t work.</strong>{problem}</div>}
     </main>
   );
 }

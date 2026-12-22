@@ -2,14 +2,14 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useState } from "react";
 import { useRemote } from "@/lib/remote";
 import { getPair, getSaved, getShared, type PairScore } from "@/lib/api";
 import { positionName } from "@/lib/positions";
-import { FEW_GAMES, Gauge, Verdict, gameCount } from "@/lib/verdict";
-import { POLL_MS, Progress } from "@/lib/progress";
+import { FEW_GAMES, Gauge, Verdict, gameCount, verdict } from "@/lib/verdict";
+import { Progress, pollFor } from "@/lib/progress";
 import { Basis, Habits, Lead, Player, Projection, peer, togetherSentence } from "@/lib/habits";
-import { AccountNotice, SaveHint, accountReady, typesRiotId, useAccount, useRiotId, visiting } from "@/lib/account";
+import { AccountNotice, SaveHint, typesRiotId, useAccount, useRiotId, visiting } from "@/lib/account";
 import { RefreshButton } from "@/lib/refresh";
 import { DifferenceChart, SituationChart } from "@/lib/posterior";
 import { ShareLink } from "@/lib/share";
@@ -17,6 +17,16 @@ import { ShareLink } from "@/lib/share";
 const POSITIONS = ["", "top", "jungle", "mid", "bot", "support"];
 
 type Query = { a?: string; b?: string; a_position?: string; b_position?: string; saved?: string; share?: string };
+
+function heading(shared: boolean, mine: boolean): string {
+  return shared || !mine ? "Duo score" : "Your duo score";
+}
+
+function Spoken({ pair, shared = false, mine = true }: { pair: PairScore | null; shared?: boolean; mine?: boolean }) {
+  const score = pair?.interaction?.score;
+  const words = pair?.pending ? pair.pending.message : score != null ? `${heading(shared, mine)}: ${score.toFixed(0)}, ${verdict(score).label}` : null;
+  return <p className="vh" role="status">{words}</p>;
+}
 
 function Result({ pair, onRefreshed, shared = false, mine = true }: { pair: PairScore; onRefreshed: () => void; shared?: boolean; mine?: boolean }) {
   const found = pair.interaction;
@@ -31,10 +41,10 @@ function Result({ pair, onRefreshed, shared = false, mine = true }: { pair: Pair
   }
   if (pair.expired) {
     const names = pair.players.map((player) => player.riot_id).join(" and ");
-    return <div className="gate"><strong>This result has expired.</strong>New games were pulled for {names} after it was shared. Ask for a new link.</div>;
+    return <div className="gate" role="alert"><strong>This result has expired.</strong>New games were pulled for {names} after it was shared. Ask for a new link.</div>;
   }
   if (!found) {
-    return <div className="gate"><strong>Can&apos;t score this duo.</strong>{pair.note}</div>;
+    return <div className="gate" role="alert"><strong>Can&apos;t score this duo.</strong>{pair.note}</div>;
   }
   const [left, right] = pair.players;
   const posteriors = found.posteriors;
@@ -46,7 +56,7 @@ function Result({ pair, onRefreshed, shared = false, mine = true }: { pair: Pair
   return (
     <>
       <section className="hero-result">
-        <h2 className="hero-score"><span className="hero-label">{shared || !mine ? "Duo score" : "Your duo score"}<span className="vh">: </span></span><Gauge score={found.score} /></h2>
+        <h2 className="hero-score"><span className="hero-label">{heading(shared, mine)}<span className="vh">: </span></span><Gauge score={found.score} /></h2>
         <div className="hero-body">
           <p className="verdict-line"><Verdict score={found.score} /></p>
           <p className="hero-players"><Player name={left.riot_id} side="left" /> as {positionName(found.positions.left)} with <Player name={right.riot_id} side="right" /> as {positionName(found.positions.right)}.</p>
@@ -109,8 +119,9 @@ function SharedQuery({ token }: { token: string }) {
     <main>
       <h1>Check a duo</h1>
       {pair?.shared_at && !pair.expired && <p className="hint">Shared result, checked on {new Date(pair.shared_at * 1000).toLocaleDateString()}.</p>}
-      {loading && !pair && <p className="sub">Loading the shared result…</p>}
-      {error && <div className="gate"><strong>Can&apos;t open this link.</strong>{error}</div>}
+      {loading && !pair && <p className="sub" role="status">Loading the shared result…</p>}
+      {error && <div className="gate" role="alert"><strong>Can&apos;t open this link.</strong>{error}</div>}
+      <Spoken pair={pair} shared />
       {pair && <Result pair={pair} onRefreshed={ignore} shared />}
       <p><Link href="/duo/">Check your own duo</Link></p>
     </main>
@@ -130,12 +141,13 @@ function PairQuery() {
   const first = asks ? yours : query.a || linkedId || "";
   const me = query.a || (asks ? undefined : linkedId);
   const saved = visitor ? undefined : query.saved;
-  const allowed = visitor || accountReady(account);
+  const allowed = !account.loading;
   const ready = allowed && Boolean(saved || (me && query.b));
   const [tick, setTick] = useState(0);
   const { data: pair, error, loading } = useRemote(
     !ready ? null : saved ? () => getSaved<PairScore>(saved) : () => getPair(me!, query.b!, query.a_position || undefined, query.b_position || undefined),
     `${params.toString()}|${ready}|${tick}`,
+    (found) => pollFor([found.pending]),
   );
   const liveUrl = pair?.players?.length === 2
     ? `/duo/?a=${encodeURIComponent(pair.players[0].riot_id)}&b=${encodeURIComponent(pair.players[1].riot_id)}${pair.positions ? `&a_position=${positionName(pair.positions.left)}&b_position=${positionName(pair.positions.right)}` : ""}`
@@ -144,13 +156,7 @@ function PairQuery() {
     if (query.saved) router.push(liveUrl);
     else setTick((count) => count + 1);
   }, [query.saved, liveUrl, router]);
-  const waiting = Boolean(pair?.pending && ["requested", "queued", "running"].includes(pair.pending.status));
   const mine = !member || Boolean(linkedId && pair?.players?.some((player) => player.riot_id.toLowerCase() === linkedId.toLowerCase()));
-  useEffect(() => {
-    if (!waiting) return;
-    const timer = setTimeout(() => setTick((count) => count + 1), POLL_MS);
-    return () => clearTimeout(timer);
-  }, [waiting, tick]);
   return (
     <main>
       <h1>Check a duo</h1>
@@ -160,22 +166,23 @@ function PairQuery() {
         <label>{member ? "Player one" : "Your Riot ID"} <input key={first} name="a" defaultValue={first} placeholder="name#tag" required /></label>
         <label>
           {member ? "Player one's position" : "Your position"}
-          <select name="a_position" defaultValue={query.a_position ?? ""}>
+          <select key={`a|${query.a_position ?? ""}`} name="a_position" defaultValue={query.a_position ?? ""}>
             {POSITIONS.map((position) => <option key={position} value={position}>{position || (member ? "main position" : "your main position")}</option>)}
           </select>
         </label>
         <label>{member ? "Player two" : "Friend's Riot ID"} <input name="b" defaultValue={query.b ?? ""} placeholder="name#tag" required /></label>
         <label>
           {member ? "Player two's position" : "Their position"}
-          <select name="b_position" defaultValue={query.b_position ?? ""}>
+          <select key={`b|${query.b_position ?? ""}`} name="b_position" defaultValue={query.b_position ?? ""}>
             {POSITIONS.map((position) => <option key={position} value={position}>{position || (member ? "main position" : "their main position")}</option>)}
           </select>
         </label>
         <button type="submit">Check</button>
       </form>}
-      {loading && !pair && <p className="sub">Checking your duo…</p>}
-      {error && <div className="gate"><strong>Can&apos;t score this duo.</strong>{error}</div>}
+      {loading && !pair && <p className="sub" role="status">Checking your duo…</p>}
+      {error && <div className="gate" role="alert"><strong>Can&apos;t score this duo.</strong>{error}</div>}
       {pair?.saved_at && <p className="hint">Saved on {new Date(pair.saved_at * 1000).toLocaleDateString()}. <Link href={liveUrl}>Check again now</Link>.</p>}
+      <Spoken pair={pair} mine={mine} />
       {pair && <Result pair={pair} onRefreshed={onRefreshed} mine={mine} />}
       {visitor && <SaveHint />}
     </main>

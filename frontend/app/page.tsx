@@ -75,7 +75,7 @@ export default function Home() {
       </div>
       <p className="sub">A score is simply a prediction. Any one game can go either way but higher scores often result in a higher winrate.</p>
 
-      {error && <div className="gate"><strong>The server isn&apos;t reachable right now.</strong>{error}</div>}
+      {error && <div className="gate" role="alert"><strong>The server isn&apos;t reachable right now.</strong>{error}</div>}
       {status?.run && <p className="footer">Model {status.run.id}</p>}
     </main>
   );
