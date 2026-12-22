@@ -3,13 +3,14 @@ import gzip
 import io
 import json
 
+import psycopg
 import pytest
 
 from synergy.config import Settings
 from synergy.ingest.contributed import LocalStore, MissingKey, S3Store, basic_reason, contribute, rank_reason
-from synergy.ingest.lock import CorpusBusy, corpus_lock
+from synergy.ingest.lock import CORPUS_LOCK, CorpusBusy, _holder, corpus_lock
 from synergy.ingest.store import Store, batch_filter
-from synergy.ingest.synthetic import generate
+from synergy.ingest.synthetic import SYNTHETIC, generate
 
 
 def _game(queue: int = 420, version: str = "16.3.1", result: str = "GameComplete", platform: str = "NA1") -> dict:
@@ -312,3 +313,72 @@ def test_an_import_that_crashes_leaves_the_store_and_the_next_run_finishes_the_g
         store.close()
     assert found["imported"] == 1 and found["in corpus"] == 0 and source.ids() == []
     assert row == {"source": "contributed", "batch": found["batch"]} and frames > 0
+
+
+def test_a_plain_save_keeps_where_a_game_came_from_and_an_import_still_sets_it(small_corpus):
+    # given
+    settings, source = small_corpus
+    found = contribute(settings, lambda summary, batch: True, source=source, lookup=lambda puuids: {})
+    store = Store(settings)
+    match = store.load_match("NA1_9000000001")
+
+    def origin():
+        with store.conn.cursor() as cursor:
+            cursor.execute("SELECT source, batch FROM matches WHERE match_id = 'NA1_9000000001'")
+            return cursor.fetchone()
+
+    # when
+    kept_by_save = store.save_match(match) and origin()
+    store.save_match(match, "contributed", "batch-20260101-000000")
+    moved = origin()
+    store.close()
+
+    # then
+    assert kept_by_save == {"source": "contributed", "batch": found["batch"]}
+    assert moved == {"source": "contributed", "batch": "batch-20260101-000000"}
+
+
+def test_a_crawled_game_without_its_timeline_takes_the_contributed_one(small_corpus):
+    # given
+    settings, source = small_corpus
+    store = Store(settings)
+    store.save_match(source.read("matches", "NA1_9000000001"))
+
+    # when
+    found = contribute(settings, lambda summary, batch: True, source=source, lookup=lambda puuids: {})
+
+    # then
+    framed = store.stored_matches(["NA1_9000000001"])
+    store.close()
+    assert found["in corpus"] == 0 and found["imported"] == 1
+    assert framed == {"NA1_9000000001": True} and source.ids() == []
+
+
+def test_the_lock_holder_is_read_from_this_database_only(fresh_database_url, crawl_database_url):
+    # given
+    elsewhere = Settings(database_url=crawl_database_url)
+
+    # when
+    with corpus_lock(elsewhere, "a job in another database"):
+        with psycopg.connect(fresh_database_url, autocommit=True) as connection:
+            free = connection.execute("SELECT pg_try_advisory_lock(%s)", (CORPUS_LOCK,)).fetchone()[0]
+            connection.execute("SELECT pg_advisory_unlock(%s)", (CORPUS_LOCK,))
+            holder = _holder(connection)
+
+    # then
+    assert free is True and holder == "another job"
+
+
+def test_made_up_games_can_be_marked_so_the_crawl_selection_leaves_them_out(tmp_path, fresh_database_url):
+    # given
+    settings = Settings(data_dir=tmp_path, database_url=fresh_database_url, corpus_batches="crawl")
+    settings.ensure_dirs()
+
+    # when
+    generate(matches=2, players=12, duos=1, settings=settings, source=SYNTHETIC)
+
+    # then
+    store = Store(settings)
+    counts, chosen = store.counts(), store.match_ids()
+    store.close()
+    assert counts["matches"] == 2 and chosen == []

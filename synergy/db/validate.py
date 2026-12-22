@@ -14,19 +14,22 @@ CHECKS = {
         "SELECT COUNT(*) AS n FROM matches WHERE queue_id IS DISTINCT FROM %s", True
     ),
     "matches without ten participations": (
-        "SELECT COUNT(*) AS n FROM (SELECT match_id FROM participations"
-        " GROUP BY match_id HAVING COUNT(*) <> %s) q", True
+        "SELECT COUNT(*) AS n FROM (SELECT m.match_id FROM matches m"
+        " LEFT JOIN participations c ON c.match_id = m.match_id"
+        " GROUP BY m.match_id HAVING COUNT(c.puuid) <> %s) q", True
     ),
     "matches without two teams of five": (
-        "SELECT COUNT(*) AS n FROM (SELECT match_id FROM participations"
-        " GROUP BY match_id, team_id HAVING COUNT(*) <> %s) q", True
+        "SELECT COUNT(*) AS n FROM (SELECT m.match_id FROM matches m"
+        " LEFT JOIN participations c ON c.match_id = m.match_id"
+        " GROUP BY m.match_id, c.team_id HAVING COUNT(c.puuid) <> %s) q", True
     ),
     "matches where both teams won or lost": (
-        "SELECT COUNT(*) AS n FROM (SELECT match_id FROM participations"
-        " GROUP BY match_id HAVING COUNT(DISTINCT win) <> 2) q", False
+        "SELECT COUNT(*) AS n FROM (SELECT m.match_id FROM matches m"
+        " LEFT JOIN participations c ON c.match_id = m.match_id"
+        " GROUP BY m.match_id HAVING COUNT(DISTINCT c.win) <> 2) q", False
     ),
     "matches riot did not complete": (
-        "SELECT COUNT(*) AS n FROM matches WHERE end_result IS DISTINCT FROM 'GameComplete'", False
+        "SELECT COUNT(*) AS n FROM matches WHERE end_result <> 'GameComplete'", False
     ),
     "participations with no match": (
         "SELECT COUNT(*) AS n FROM participations c"
@@ -48,10 +51,15 @@ CHECKS = {
         "SELECT COUNT(*) AS n FROM matches m"
         " WHERE NOT EXISTS (SELECT 1 FROM frames f WHERE f.match_id = m.match_id)", False
     ),
+    "matches with no events": (
+        "SELECT COUNT(*) AS n FROM matches m"
+        " WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.match_id = m.match_id)", False
+    ),
     "player games short of the window in a full length match": (
-        "SELECT COUNT(*) AS n FROM (SELECT f.match_id, f.puuid FROM frames f"
-        " JOIN matches m ON m.match_id = f.match_id WHERE f.minute < %s"
-        " AND m.game_duration >= %s GROUP BY f.match_id, f.puuid HAVING COUNT(*) <> %s) q", True
+        "SELECT COUNT(*) AS n FROM (SELECT c.match_id, c.puuid FROM participations c"
+        " JOIN matches m ON m.match_id = c.match_id"
+        " LEFT JOIN frames f ON f.match_id = c.match_id AND f.puuid = c.puuid AND f.minute < %s"
+        " WHERE m.game_duration >= %s GROUP BY c.match_id, c.puuid HAVING COUNT(f.minute) <> %s) q", True
     ),
     "frames with a negative minute": (
         "SELECT COUNT(*) AS n FROM frames WHERE minute < 0", False

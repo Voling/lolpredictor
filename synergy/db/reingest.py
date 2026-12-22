@@ -2,7 +2,7 @@ import logging
 import os
 
 from ..config import Settings, get_settings
-from ..ingest.store import Store
+from ..ingest.store import UNREADABLE, Store
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ def _chunk(settings: Settings, match_ids: list[str]) -> tuple[int, int, int]:
                 added_frames, added_events = store.ingest_timeline(
                     match_id, store.load_timeline(match_id)
                 )
-            except (FileNotFoundError, KeyError, OSError) as exc:
+            except UNREADABLE as exc:
                 logger.warning("skipped %s: %s", match_id, exc)
                 skipped += 1
                 continue

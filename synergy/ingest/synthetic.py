@@ -3,7 +3,7 @@ import random
 
 from ..config import Settings, get_settings
 from ..ranks import rank_to_lp
-from .store import Store
+from .store import CRAWL, Store
 
 POSITIONS = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
 CHAMPIONS = {
@@ -23,6 +23,7 @@ ANCHORS = {
 OBJECTIVES = [(9800, 4400), (4400, 10200), (7500, 7500), (11000, 11000), (4000, 4000)]
 BASES = {100: (1100, 1100), 200: (13900, 13900)}
 RECALL_CHANCE = 0.12
+SYNTHETIC = "synthetic"
 STYLE_KEYS = ["aggro", "farm", "vision", "roam", "group", "objective"]
 TIERS = [("MASTER", "I"), ("MASTER", "I"), ("GRANDMASTER", "I"), ("CHALLENGER", "I")]
 
@@ -336,6 +337,7 @@ def generate(
     duos: int = 30,
     seed: int = 7,
     settings: Settings | None = None,
+    source: str = CRAWL,
 ) -> dict:
     settings = settings or get_settings()
     rng = random.Random(seed)
@@ -367,6 +369,6 @@ def generate(
                 chosen[rng.randrange(10)] = 0
             selection = [roster[i] for i in chosen]
             match, timeline = _make_match(index, selection, rng, settings)
-            store.save_match(match)
+            store.save_match(match, source=source)
             store.save_timeline(match["metadata"]["matchId"], timeline)
         return store.counts()

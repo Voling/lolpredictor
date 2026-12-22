@@ -6,6 +6,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .riot.routing import account_region, region_for
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 load_dotenv(REPO_ROOT / ".env")
@@ -57,7 +59,7 @@ TIER_ORDER = [
 class Settings:
     riot_api_key: str = field(default_factory=lambda: _str("RIOT_API_KEY", ""), repr=False)
     platform: str = field(default_factory=lambda: _str("RIOT_PLATFORM", "na1"))
-    region: str = field(default_factory=lambda: _str("RIOT_REGION", "americas"))
+    region: str = field(default_factory=lambda: _str("RIOT_REGION", ""))
     seed_riot_id: str = field(default_factory=lambda: _str("SEED_RIOT_ID", "bblskibs#gotg"))
 
     queue_id: int = field(default_factory=lambda: _int("CRAWL_QUEUE_ID", 420))
@@ -104,7 +106,7 @@ class Settings:
     max_matches: int = field(default_factory=lambda: _int("CRAWL_MAX_MATCHES", 2000))
     max_players: int = field(default_factory=lambda: _int("CRAWL_MAX_PLAYERS", 400))
     max_depth: int = field(default_factory=lambda: _int("CRAWL_MAX_DEPTH", 3))
-    fetch_timelines: bool = field(default_factory=lambda: _str("CRAWL_TIMELINES", "1") == "1")
+    fetch_timelines: bool = field(default_factory=lambda: _bool("CRAWL_TIMELINES", True))
     max_requests: int = field(default_factory=lambda: _int("CRAWL_MAX_REQUESTS", 2600))
     identify_reserve: int = field(default_factory=lambda: _int("CRAWL_IDENTIFY_RESERVE", 200))
     crawl_since_days: int = field(default_factory=lambda: _int("CRAWL_SINCE_DAYS", 0))
@@ -135,6 +137,13 @@ class Settings:
     shrinkage_k: float = field(default_factory=lambda: _float("SYNERGY_SHRINKAGE_K", 12.0))
     style_shrinkage_k: float = field(default_factory=lambda: _float("STYLE_SHRINKAGE_K", 5.0))
     min_profile_games: int = field(default_factory=lambda: _int("MIN_PROFILE_GAMES", 3))
+
+    def __post_init__(self) -> None:
+        self.region = self.region or region_for(self.platform)
+
+    @property
+    def account_region(self) -> str:
+        return account_region(self.region)
 
     @property
     def raw_dir(self) -> Path:
