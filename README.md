@@ -9,7 +9,7 @@ Run everything from the repo root with the virtualenv active and `RIOT_API_KEY` 
 | `docker compose up -d postgres redis broker` | Start the database, the cache and the Celery broker |
 | `python -m synergy worker` | Celery workers for the pipeline's parallel jobs, keep running during a pipeline |
 | `python -m synergy crawl` | Pull ranked matches from the Riot API, resumable |
-| `python -m synergy pipeline` | Rebuild features and models into a new run, then serve it; with `--until STEP` it stops there and serves nothing |
+| `python -m synergy pipeline` | Rebuild features and models into a new run, then serve it |
 | `python -m synergy pipeline --batches crawl` | Train on the crawl alone, or on a comma list of batches from a past manifest |
 | `python -m synergy contributed` | Import the Master+ games waiting in `CONTRIBUTED_STORE` as a new batch and empty the store, after you confirm |
 | `python -m synergy runs` | List runs and which one is served |
@@ -24,7 +24,6 @@ Run everything from the repo root with the virtualenv active and `RIOT_API_KEY` 
 | `cd frontend && npm run dev` | Site on :3000 |
 | `cd frontend && npm run e2e` | Browser tests against a running stack |
 | `pytest` | Unit tests |
-| `bash deploy/deploy.sh` | Deploy the served run, the site, Cognito sign in and the WAF to AWS with Terraform, copying `RIOT_API_KEY` into SSM; it refuses while the backend is paused |
-| `terraform -chdir=deploy/terraform apply -var image_uri=REPOSITORY@sha256:DIGEST` | Apply infrastructure changes alone, with the image the API runs now |
+| `bash deploy/deploy.sh` | Deploy the served run, the site, Cognito sign in and the WAF to AWS with Terraform, copying `RIOT_API_KEY` into SSM |
 | `bash deploy/publish_model.sh` | Upload the served run to the models bucket; the API fetches it on its next cold start, no deploy needed |
 | GitHub Actions `backend` and `frontend` | Deploy each side on its own when its files change on main, or by hand from the Actions tab |

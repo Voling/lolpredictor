@@ -27,15 +27,14 @@ Read that gain on gold, not on wins. When the pair model still trained on the en
 result, the same change moved its AUC by -0.0003 and log loss by -0.0006, because a binary
 whole game outcome shared across ten pairs discards most of what the representation knows.
 Every improvement measured that way had the same shape, which is one of the reasons win is
-no longer the target of any model that scores a pair; it only prices objectives in gold.
+no longer a training target anywhere in the project.
 
 The encoder still trains on every game including the halves it is scored against. Its loss
-never sees the outcome directly, only player identity, but its inputs carry gold per minute through
-minute 15, so some of the target can reach the signature. The clean
+never sees the outcome, only player identity, so the target is not exposed, but the clean
 version fits the encoder on one half of matches and scores the other.
 
 Hand written features aimed at one role do not survive the same tests. Jungle camp order is
 close to universal: a per jungler transition matrix over 14 camps learned from 100,791 clears
-lifts prediction of the next camp by 0.00434 nats, about what general movement lifts over its own
-position matrix (0.00478), and its signature loses to 16 of 40 nulls on the outcome. What varies between junglers is timing
+lifts prediction of the next camp by 0.00434 nats where general movement lifts 0.09579, and
+its signature loses to 16 of 40 nulls on the outcome. What varies between junglers is timing
 and deviation, not sequence. See [movement.md](movement.md).

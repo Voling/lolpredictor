@@ -36,8 +36,8 @@ each go, and `kappa` rose from 28 to 307 because a position row is already close
 | null draws reaching the real value | **0 of 40**, so exact p ≤ 1/41 |
 
 Raw per-player matrices score -68.9 because they give unseen transitions zero probability,
-which is what the shrinkage is for. `kappa` of 307 against rows averaging 30 transitions means
-the position prior carries about ten times the weight of a player's own history.
+which is what the shrinkage is for. `kappa` of 30 against rows averaging 30 transitions means
+a player's own history and the global prior carry about equal weight.
 
 The signature is the log ratio of a player's shrunk matrix to the global one, reduced to 12
 components, fitted on 21,917 matches and scored on 21,918 disjoint ones so no player's own

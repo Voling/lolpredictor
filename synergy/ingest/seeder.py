@@ -295,7 +295,7 @@ class Seeder:
             if self.report.players_crawled >= self.settings.max_players:
                 break
             if self._out_of_room():
-                logger.info("stopping at %s matches and %s requests", self.report.matches_added, self._spent())
+                logger.info("crawl budget spent, stopping at %s requests", self._spent())
                 break
             batch = self.store.pop_frontier(1)
             if not batch:

@@ -29,7 +29,7 @@ variable "bootstrap" {
 variable "image_uri" {
   type        = string
   default     = ""
-  description = "API image in the ECR repository by digest. Functions that already exist keep the image CI gave them"
+  description = "API image in the ECR repository by digest; empty only while the repository is first created"
 
   validation {
     condition     = var.bootstrap || can(regex("@sha256:[0-9a-f]{64}$", var.image_uri))
@@ -108,7 +108,7 @@ variable "monthly_budget" {
 variable "killswitch_budget" {
   type        = number
   default     = 30
-  description = "Backend cost in USD for the month at which the killswitch pauses the backend, and again at 150 and 200 percent of it"
+  description = "Backend cost in USD for the month at which the killswitch pauses the backend"
 }
 
 variable "signup_rate_limit" {
@@ -150,7 +150,7 @@ variable "evaluated_cap_gb" {
 variable "daily_evaluations" {
   type        = number
   default     = 20
-  description = "New players pulled from Riot each UTC day across every account; signed out visitors have anonymous_evaluations"
+  description = "New players pulled from Riot each UTC day across everyone"
 }
 
 variable "anonymous_evaluations" {

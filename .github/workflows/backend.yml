@@ -130,7 +130,8 @@ jobs:
             [ "$code" = "401" ] && [ "$recent" = "200" ] && exit 0
             sleep 15
           done
-          echo "expected 401 from the API and 200 from the recent duos, got $code and $recent" >&2
+          [ "$code" = "401" ] || echo "expected 401 from the API, got $code" >&2
+          [ "$recent" = "200" ] || echo "expected 200 from /api/recent, got $recent" >&2
           exit 1
       - name: Put the previous images back
         if: ${{ (failure() || cancelled()) && steps.update.outcome != 'skipped' && steps.update.outcome != '' }}

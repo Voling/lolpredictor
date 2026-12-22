@@ -45,7 +45,6 @@ TABLES =("participations", "opportunities", "event_responses", "objectives", "wa
 BUNDLE_FILES = (*FIT_FILES, "habit_basis.npz", "movement_basis.npz", "embedding_basis.npz", "timeline_encoder.pt", "position_sigma.json")
 MOVES = "movement_transitions.npz"
 BASIS = ("style.json", "reduced.npz")
-NONE_USABLE = "We can't use any of this player's recent ranked games."
 STEPS = ("fetching", "loading", "features", "positions", "reactions", "tendencies", "habits", "movement", "embedding", "scoring")
 
 
@@ -233,9 +232,9 @@ class Evaluator:
         self._step("loading", 0, len(games))
         match_ids = self.load(games)
         if not match_ids:
-            from .api.downloads import NoGames
+            from .api.downloads import NONE_FETCHED, NoGames
 
-            raise NoGames(NONE_USABLE)
+            raise NoGames(NONE_FETCHED)
         self._step("features")
         _extract(settings, match_ids, 0)
         for name in TABLES:
