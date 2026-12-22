@@ -22,7 +22,7 @@ ADDITIVE_PENALTIES = (1e2, 1e3, 1e4)
 SEAT_PENALTIES = (1e1, 3e1, 1e2, 3e2, 1e3, 3e3, 1e4, 3e4, 1e5, 3e5)
 PRODUCT_PENALTIES = (1e3, 1e4, 1e5, 1e6, 1e7)
 PLANTED = (50.0, 100.0)
-NULLS = 3
+NULLS = 20
 FLOOR = 10.0
 DEPTHS = (20, 50)
 SMALLEST_SLICE = 2000
@@ -177,8 +177,25 @@ def calibration(predicted: np.ndarray, realised: np.ndarray) -> float:
     return float((centred * (realised - realised.mean())).sum() / spread) if spread > 0.0 else 1.0
 
 
-def directions(reduced: np.ndarray, rows: np.ndarray, components: int) -> np.ndarray:
-    sample = reduced[rows[: min(len(rows), 20000)]].reshape(-1, reduced.shape[-1]).astype(np.float64)
+def role_centres(reduced: np.ndarray, rows: np.ndarray, blue: np.ndarray, red: np.ndarray) -> np.ndarray:
+    centres = np.zeros((len(POSITIONS), reduced.shape[-1]))
+    for index in range(len(POSITIONS)):
+        for side in (blue, red):
+            for start in range(0, len(rows), BLOCK):
+                chunk = rows[start : start + BLOCK]
+                centres[index] += reduced[chunk, side[chunk, index]].sum(axis=0, dtype=np.float64)
+    return centres / (2.0 * len(rows))
+
+
+def directions(reduced: np.ndarray, rows: np.ndarray, components: int, places: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+    picked = rows[: min(len(rows), 20000)]
+    sample = np.array(reduced[picked], dtype=np.float64)
+    if places is not None:
+        blue, red, centres = places
+        for index in range(len(POSITIONS)):
+            for side in (blue, red):
+                sample[np.arange(len(picked)), side[picked, index]] -= centres[index]
+    sample = sample.reshape(-1, reduced.shape[-1])
     sample = sample - sample.mean(axis=0)
     _, _, found = np.linalg.svd(sample[:: max(1, len(sample) // 40000)], full_matrices=False)
     return found[:components].T
@@ -200,10 +217,12 @@ def pair_design(
     upper: tuple[np.ndarray, np.ndarray],
     shuffle: np.random.Generator | None = None,
     cells: torch.Tensor | None = None,
+    centres: np.ndarray | None = None,
 ) -> PairRows:
     source = cells if cells is not None else torch.as_tensor(board.reduced)
     device = source.device
     project = torch.as_tensor(projection, dtype=torch.float32, device=device)
+    usual = torch.zeros((len(POSITIONS), project.shape[1]), device=device) if centres is None else torch.as_tensor(centres, dtype=torch.float32, device=device) @ project
     left_index = torch.as_tensor(upper[0], device=device)
     right_index = torch.as_tensor(upper[1], device=device)
     additive, products, target, depth, premade = [], [], [], [], []
@@ -226,7 +245,11 @@ def pair_design(
             a, b = board.blue[chunk, first], board.blue[chunk, second]
             c, d = board.red[chunk, first], board.red[chunk, second]
             ta, tb, tc, td = seat(a), seat(b), seat(c), seat(d)
-            additive.append((block[at, ta] + block[at, tb]) - (block[at, tc] + block[at, td]))
+            by_role = torch.zeros((len(chunk), len(POSITIONS), small.shape[-1]), device=device)
+            by_role[:, first] = small[at, ta] - small[at, tc]
+            by_role[:, second] = small[at, tb] - small[at, td]
+            shared = (block[at, ta] + block[at, tb]) - (block[at, tc] + block[at, td])
+            additive.append(torch.cat([shared, by_role.flatten(1)], dim=1))
             if board.swings is None:
                 target.append(board.gold[chunk, a] + board.gold[chunk, b] - board.gold[chunk, c] - board.gold[chunk, d])
             else:
@@ -242,8 +265,8 @@ def pair_design(
             depth.append(np.minimum.reduce([board.games[chunk, a], board.games[chunk, b], board.games[chunk, c], board.games[chunk, d]]))
             premade.append(np.array([couple(row, a[k], b[k]) in board.premade for k, row in enumerate(chunk)]))
             order = seat(shuffle.permutation(len(chunk))) if shuffle is not None else at
-            ours = small[at, ta][:, :, None] * small[order, tb[order]][:, None, :]
-            theirs = small[at, tc][:, :, None] * small[order, td[order]][:, None, :]
+            ours = (small[at, ta] - usual[first])[:, :, None] * (small[order, tb[order]] - usual[second])[:, None, :]
+            theirs = (small[at, tc] - usual[first])[:, :, None] * (small[order, td[order]] - usual[second])[:, None, :]
             ours, theirs = ours + ours.transpose(1, 2), theirs + theirs.transpose(1, 2)
             products.append((ours - theirs)[:, left_index, right_index])
     return PairRows(
@@ -255,10 +278,10 @@ def pair_design(
     )
 
 
-def _scaled(fitted: torch.Tensor, held: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
-    spread = fitted.std(dim=0, unbiased=False, keepdim=True)
+def _scaled(core: torch.Tensor, *others: torch.Tensor) -> tuple[list[torch.Tensor], np.ndarray]:
+    spread = core.std(dim=0, unbiased=False, keepdim=True)
     spread[spread == 0.0] = 1.0
-    return fitted / spread, held / spread, spread[0].cpu().numpy().astype(np.float64)
+    return [block / spread for block in (core, *others)], spread[0].cpu().numpy().astype(np.float64)
 
 
 def _gram(design: np.ndarray, values: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -303,50 +326,64 @@ def _predict(parts: list[torch.Tensor], weights: torch.Tensor, middle: float) ->
     return out
 
 
-def _fit_pair(left, right, widths, held_parts, held_values, middle) -> dict:
-    width = widths[0]
-    device = left.device
-    alone = None
-    for penalty in ADDITIVE_PENALTIES:
-        weights = _solve(left[:width, :width], right[:width], torch.full((width,), penalty, dtype=torch.float64, device=device))
-        score = _explained(held_values, _predict(held_parts[:1], weights, middle))
-        if alone is None or score > alone[0]:
-            alone = (score, weights)
-    together = None
-    for first in ADDITIVE_PENALTIES:
-        for second in PRODUCT_PENALTIES:
-            penalty = torch.cat(
-                [torch.full((widths[0],), first, dtype=torch.float64, device=device), torch.full((widths[1],), second, dtype=torch.float64, device=device)]
-            )
-            weights = _solve(left, right, penalty)
-            score = _explained(held_values, _predict(held_parts, weights, middle))
-            if together is None or score > together[0]:
-                together = (score, weights)
-    return {"alone": alone[0], "alone_weights": alone[1], "together": together[0], "weights": together[1]}
+def _chosen(gram: tuple, check_parts: list, check_values: torch.Tensor, middle: float, penalties: list[torch.Tensor]) -> torch.Tensor:
+    best = None
+    for penalty in penalties:
+        score = _explained(check_values, _predict(check_parts, _solve(*gram, penalty), middle))
+        if best is None or score > best[0]:
+            best = (score, penalty)
+    return best[1]
 
 
-def _slice(name, fitted: PairRows, held: PairRows, fit_target, test_target, mask_fit, mask_test, widths, fit_middle, found) -> dict | None:
-    if int(mask_test.sum()) < SMALLEST_SLICE:
+def _fit_pair(core: tuple, check: tuple, held: tuple) -> dict:
+    core_parts, core_values = core
+    check_parts, check_values = check
+    held_parts, held_values = held
+    widths, device = [part.shape[1] for part in core_parts], core_values.device
+    middle = float((core_values.double().sum() + check_values.double().sum()) / (len(core_values) + len(check_values)))
+    left, right = _gram_parts(core_parts, core_values - middle)
+    extra_left, extra_right = _gram_parts(check_parts, check_values - middle)
+
+    def flat(*levels):
+        return torch.cat([torch.full((width,), level, dtype=torch.float64, device=device) for width, level in zip(widths, levels)])
+
+    cut = widths[0]
+    alone = _chosen((left[:cut, :cut], right[:cut]), check_parts[:1], check_values, middle, [flat(first) for first in ADDITIVE_PENALTIES])
+    both = _chosen((left, right), check_parts, check_values, middle, [flat(first, second) for first in ADDITIVE_PENALTIES for second in PRODUCT_PENALTIES])
+    left, right = left + extra_left, right + extra_right
+    alone_weights, weights = _solve(left[:cut, :cut], right[:cut], alone), _solve(left, right, both)
+    return {
+        "alone": _explained(held_values, _predict(held_parts[:1], alone_weights, middle)),
+        "alone_weights": alone_weights,
+        "together": _explained(held_values, _predict(held_parts, weights, middle)),
+        "weights": weights,
+        "middle": middle,
+    }
+
+
+def _picked(split: tuple, mask: np.ndarray) -> tuple:
+    parts, values = split
+    rows = torch.as_tensor(np.nonzero(mask)[0], device=values.device)
+    return [part[rows] for part in parts], values[rows]
+
+
+def _slice(name: str, splits: tuple, masks: tuple, found: dict) -> dict | None:
+    if int(masks[2].sum()) < SMALLEST_SLICE:
         return None
-    device = fit_target.device
-    rows_test = torch.as_tensor(np.nonzero(mask_test)[0], device=device)
-    values = test_target[rows_test]
-    parts = [held.additive[rows_test], held.products[rows_test]]
-    width = widths[0]
-    scored_alone = _explained(values, _predict(parts[:1], found["alone_weights"], fit_middle))
-    scored_together = _explained(values, _predict(parts, found["weights"], fit_middle))
+    parts, values = _picked(splits[2], masks[2])
+    width = parts[0].shape[1]
+    scored_alone = _explained(values, _predict(parts[:1], found["alone_weights"], found["middle"]))
+    scored_together = _explained(values, _predict(parts, found["weights"], found["middle"]))
+    fitted = int(masks[0].sum() + masks[1].sum())
     out = {
-        "rows_fitted": int(mask_fit.sum()),
-        "rows_held_out": int(len(rows_test)),
+        "rows_fitted": fitted,
+        "rows_held_out": int(len(values)),
         "target_spread": round(float(values.double().std(unbiased=False)), 1),
         "scored_gain": round(scored_together - scored_alone, 5),
         "scored_spread": round(float((parts[1] @ found["weights"][width:].float()).double().std(unbiased=False)), 1),
     }
-    if int(mask_fit.sum()) >= SMALLEST_REFIT:
-        rows_fit = torch.as_tensor(np.nonzero(mask_fit)[0], device=device)
-        middle = float(fit_target[rows_fit].double().mean())
-        left, right = _gram_parts([fitted.additive, fitted.products], fit_target - middle, rows_fit)
-        refit = _fit_pair(left, right, widths, parts, values, middle)
+    if fitted >= SMALLEST_REFIT and masks[1].any():
+        refit = _fit_pair(_picked(splits[0], masks[0]), _picked(splits[1], masks[1]), (parts, values))
         out["refit_gain"] = round(refit["together"] - refit["alone"], 5)
         out["refit_spread"] = round(float((parts[1] @ refit["weights"][width:].float()).double().std(unbiased=False)), 1)
     print(f"  {name:14} {out}", flush=True)
@@ -394,29 +431,27 @@ def fit_mirrored(
 
     clock = time.time()
     cells = on_device(reduced, device)
-    projection = directions(reduced, fit, components)
+    centres = role_centres(reduced, fit, blue, red)
+    projection = directions(reduced, fit, components, (blue, red, centres))
     upper = np.triu_indices(components)
-    fitted = pair_design(board, projection, fit, upper, cells=cells)
-    held = pair_design(board, projection, test, upper, cells=cells)
-    fitted.additive, held.additive, _ = _scaled(fitted.additive, held.additive)
-    fitted.products, held.products, product_spread = _scaled(fitted.products, held.products)
-    widths = (fitted.additive.shape[1], fitted.products.shape[1])
-    fit_target = torch.as_tensor(fitted.target, dtype=torch.float32, device=device)
-    test_target = torch.as_tensor(held.target, dtype=torch.float32, device=device)
-    held_parts = [held.additive, held.products]
-    print(f"{len(fitted.target):,} pair rows fitted, spread {fitted.target.std():,.0f} gold, design built in {time.time() - clock:.0f}s", flush=True)
+    rows = (*validation_split(fit, seed), test)
+    built = [pair_design(board, projection, part, upper, cells=cells, centres=centres) for part in rows]
+    additive, _ = _scaled(*[part.additive for part in built])
+    products, product_spread = _scaled(*[part.products for part in built])
+    targets = [torch.as_tensor(part.target, dtype=torch.float32, device=device) for part in built]
+    for part in built:
+        part.additive = part.products = None
+    splits = tuple(([cell, product], values) for cell, product, values in zip(additive, products, targets))
+    fitted_target = np.concatenate([built[0].target, built[1].target])
+    print(f"{len(fitted_target):,} pair rows fitted, spread {fitted_target.std():,.0f} gold, design built in {time.time() - clock:.0f}s", flush=True)
 
     clock = time.time()
-    middle = float(fitted.target.mean())
-    left, right = _gram_parts([fitted.additive, fitted.products], fit_target - middle)
-    found = _fit_pair(left, right, widths, held_parts, test_target, middle)
-    weights = found["weights"].cpu().numpy()
-    product_weights = weights[widths[0] :] / product_spread
+    found = _fit_pair(*splits)
+    width = additive[0].shape[1]
     compact = np.zeros((components, components))
-    compact[upper[0], upper[1]] = product_weights
-    compact = (compact + compact.T) / 2.0
-    matrix = projection @ compact @ projection.T * (TEAM_PAIRS * dim)
-    own = held.products @ found["weights"][widths[0] :].float()
+    compact[upper[0], upper[1]] = found["weights"].cpu().numpy()[width:] / product_spread
+    matrix = projection @ (compact + compact.T) @ projection.T * (TEAM_PAIRS * dim)
+    own = products[2] @ found["weights"][width:].float()
     report = {
         "target": (
             f"each pair's gold at {settings.target_minute} against the same two enemy seats"
@@ -426,11 +461,11 @@ def fit_mirrored(
         "device": device,
         "minute": settings.target_minute,
         "matches": int(sound.sum()),
-        "pair_rows": int(len(fitted.target)),
-        "held_out_rows": int(len(held.target)),
+        "pair_rows": int(len(fitted_target)),
+        "held_out_rows": int(len(built[2].target)),
         "columns": dim,
         "components": components,
-        "target_spread": round(float(fitted.target.std()), 1),
+        "target_spread": round(float(fitted_target.std()), 1),
         "cells_alone": round(found["alone"], 5),
         "with_interaction": round(found["together"], 5),
         "gain": round(found["together"] - found["alone"], 5),
@@ -442,26 +477,21 @@ def fit_mirrored(
         flush=True,
     )
 
-    slices = {}
-    for depth in DEPTHS:
-        slices[f"both pairs {depth}+ games in position"] = (fitted.depth >= depth, held.depth >= depth)
-    slices["premade"] = (fitted.premade, held.premade)
-    slices["strangers"] = (~fitted.premade, ~held.premade)
+    slices = {f"both pairs {depth}+ games in position": tuple(part.depth >= depth for part in built) for depth in DEPTHS}
+    slices["premade"] = tuple(part.premade for part in built)
+    slices["strangers"] = tuple(~part.premade for part in built)
     report["slices"] = {}
-    for name, (mask_fit, mask_test) in slices.items():
-        result = _slice(name, fitted, held, fit_target, test_target, mask_fit, mask_test, widths, middle, found)
+    for name, masks in slices.items():
+        result = _slice(name, splits, masks, found)
         if result is not None:
             report["slices"][name] = result
 
     rng = np.random.default_rng(1000)
     draws = []
     for draw in range(NULLS):
-        shuffled_fit = pair_design(board, projection, fit, upper, shuffle=rng, cells=cells).products
-        shuffled_test = pair_design(board, projection, test, upper, shuffle=rng, cells=cells).products
-        shuffled_fit, shuffled_test, _ = _scaled(shuffled_fit, shuffled_test)
-        null_left, null_right = _gram_parts([fitted.additive, shuffled_fit], fit_target - middle)
-        null = _fit_pair(null_left, null_right, widths, [held.additive, shuffled_test], test_target, middle)
-        del shuffled_fit, shuffled_test
+        shuffled, _ = _scaled(*[pair_design(board, projection, part, upper, shuffle=rng, cells=cells, centres=centres).products for part in rows])
+        null = _fit_pair(*[([cell, product], values) for cell, product, values in zip(additive, shuffled, targets)])
+        del shuffled
         draws.append(round(null["together"] - null["alone"], 5))
         print(f"  partners shuffled {draw + 1}/{NULLS}: the interaction adds {draws[-1]:+.5f}", flush=True)
     report["shuffled"] = draws
@@ -470,17 +500,13 @@ def fit_mirrored(
     for level in PLANTED:
         seeded = np.random.default_rng(7).normal(size=(components, components))
         seeded = torch.as_tensor((seeded + seeded.T)[upper[0], upper[1]], dtype=torch.float32, device=device)
-        raw_fit, raw_test = fitted.products @ seeded, held.products @ seeded
-        scale = level / float(raw_fit.double().std(unbiased=False))
-        planted_fit, planted_test = fit_target + raw_fit * scale, test_target + raw_test * scale
-        planted_middle = float(planted_fit.double().mean())
-        planted_left, planted_right = _gram_parts([fitted.additive, fitted.products], planted_fit - planted_middle)
-        recovered = _fit_pair(planted_left, planted_right, widths, held_parts, planted_test, planted_middle)
+        scale = level / float((products[0] @ seeded).double().std(unbiased=False))
+        recovered = _fit_pair(*[(parts, values + parts[1] @ seeded * scale) for parts, values in splits])
         planted[f"{level:.0f} gold"] = round(recovered["together"] - recovered["alone"], 5)
         print(f"  planted {level:.0f} gold: the interaction adds {planted[f'{level:.0f} gold']:+.5f}", flush=True)
     report["planted"] = planted
     report["informative"] = bool(
-        report["interaction_spread"] >= FLOOR and report["gain"] > max(draws) and planted[f"{PLANTED[0]:.0f} gold"] > 0.0
+        report["interaction_spread"] >= FLOOR and report["gain"] > max(draws) and planted[f"{PLANTED[0]:.0f} gold"] > max(draws)
     )
 
     matrix_file, report_file = artifact_names(target)
@@ -491,6 +517,8 @@ def fit_mirrored(
         columns=np.array(columns),
         centre=basis["centre"],
         spread=basis["spread"],
+        role_centres=centres,
+        role_positions=np.array(list(POSITIONS)),
         units=np.array(f"gold at {settings.target_minute}"),
         minute=settings.target_minute,
     )
@@ -535,8 +563,9 @@ def fit_positions(
     names = basis["seat_puuid"]
     core, check = validation_split(fit, seed)
     held, validated, penalties, weights = {}, {}, {}, np.zeros((len(POSITIONS), len(columns)))
-    centres, quantiles = np.zeros((len(POSITIONS), len(columns))), np.zeros((len(POSITIONS), len(grid)))
-    scale = np.ones(len(POSITIONS))
+    quantiles = np.zeros((len(POSITIONS), len(grid)))
+    centres = role_centres(reduced, fit, blue, red)
+    core_weights, scale = np.zeros_like(weights), np.ones(len(POSITIONS))
     for index, name in enumerate(POSITIONS):
         design_fit = reduced[core, blue[core, index]].astype(np.float32) - reduced[core, red[core, index]].astype(np.float32)
         design_check = reduced[check, blue[check, index]].astype(np.float32) - reduced[check, red[check, index]].astype(np.float32)
@@ -554,14 +583,13 @@ def fit_positions(
         validated[name], penalties[name] = round(found["validation"], 5), found["penalty"]
         held[name] = round(explained(values_test, found["middle"] + design_test @ found["weights"].astype(np.float32)), 5)
         weights[index] = np.where(dead, 0.0, found["weights"] / spread)
-        checked = np.where(dead, 0.0, found["core"] / spread)
-        centres[index] = (reduced[fit, blue[fit, index]].mean(axis=0, dtype=np.float64) + reduced[fit, red[fit, index]].mean(axis=0, dtype=np.float64)) / 2.0
+        core_weights[index] = np.where(dead, 0.0, found["core"] / spread)
+        scale[index] = calibration(design_check @ found["core"].astype(np.float32), values_check)
 
         def served(rows, side, using):
             picked = [table["at"][f"{names[row, seat]}|{name}"] for row, seat in zip(rows, side[rows, index])]
             return (table["means"][picked] - centres[index]) @ using
 
-        scale[index] = calibration(served(check, blue, checked) - served(check, red, checked), values_check)
         readings = scale[index] * np.concatenate([served(fit, blue, weights[index]), served(fit, red, weights[index])])
         quantiles[index] = np.quantile(readings, grid)
         print(
@@ -573,6 +601,7 @@ def fit_positions(
     np.savez(
         settings.model_dir / SEATS_FILE,
         weights=weights,
+        core_weights=core_weights,
         centres=centres,
         scale=scale,
         quantiles=quantiles,

@@ -8,7 +8,7 @@ from ..config import Settings, get_settings
 from ..features.positions import KEY, POSITIONS
 from .interaction import SEED, _basis, combination_keys
 from .mirrored import SEATS_FILE, seat_gold, seats_by_position, validation_split
-from .serving import CHAMPION_EFFECTS, DUO_RECORDS, DUO_REPORT, DUO_SCORES, MATRIX_FILE, PLAYER_HISTORY, SCORES_FILE, TEAM_PAIRS
+from .serving import CHAMPION_EFFECTS, DUO_RECORDS, DUO_REPORT, DUO_SCORES, MATRIX_FILE, PLAYER_HISTORY, SCORES_FILE, TEAM_PAIRS, duo_record, role_centres_of
 
 KEPT_GAMES = 2
 SPLIT_GAMES = 10
@@ -23,13 +23,14 @@ def _npz(path) -> dict:
         return {name: data[name] for name in data.files}
 
 
-def seat_predictions(reduced: np.ndarray, rows: np.ndarray, blue: np.ndarray, red: np.ndarray, seats: dict) -> np.ndarray:
+def seat_predictions(reduced: np.ndarray, rows: np.ndarray, blue: np.ndarray, red: np.ndarray, seats: dict, using: str = "weights") -> np.ndarray:
     predicted = np.zeros(reduced.shape[:2])
+    weights = seats[using] if using in seats else seats["weights"]
     for k in range(len(POSITIONS)):
         scale = float(seats["scale"][k]) if "scale" in seats else 1.0
         for side in (blue, red):
             where = side[rows, k]
-            predicted[rows, where] = scale * ((reduced[rows, where].astype(np.float64) - seats["centres"][k]) @ seats["weights"][k])
+            predicted[rows, where] = scale * ((reduced[rows, where].astype(np.float64) - seats["centres"][k]) @ weights[k])
     return predicted
 
 
@@ -74,7 +75,9 @@ class History:
         self.sigma2 = float(values.var())
         self.champion_index, self.champion_effect, self.champion_games, self.champion_tau = shrunk(joined(seat_position, seat_champion), values, self.sigma2)
         beyond = values - self.champion_played(seat_position, seat_champion)
-        self.form_index, self.form_effect, self.form_games, self.form_tau = shrunk(joined(seat_name, seat_position), beyond, self.sigma2)
+        form_keys = joined(seat_name, seat_position)
+        self.form_index, self.form_effect, self.form_games, self.form_tau = shrunk(form_keys, beyond, self.sigma2)
+        self.form_total = np.bincount(self.form_index.get_indexer(form_keys), weights=beyond, minlength=len(self.form_index))
         expected = lookup(self.champion_index, self.champion_effect, joined(pools["position"].to_numpy(), pools["champion_name"].to_numpy()))
         weighted = pools.assign(weighted=expected * pools["games"].to_numpy())
         totals = weighted.groupby(KEY, sort=False)[["weighted", "games"]].sum()
@@ -91,6 +94,19 @@ class History:
     def form(self, names: np.ndarray, positions: np.ndarray) -> np.ndarray:
         return lookup(self.form_index, self.form_effect, joined(names, positions))
 
+    def apart(self, names: np.ndarray, positions: np.ndarray, partners: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        keys = joined(names, positions)
+        at = self.form_index.get_indexer(keys)
+        shared = pd.factorize(joined(keys, partners))[0]
+        games = np.bincount(shared)[shared]
+        other_games = np.maximum(self.form_games[at] - games, 0.0)
+        other_total = self.form_total[at] - np.bincount(shared, weights=values)[shared]
+        between = self.form_tau**2
+        if between <= 0.0:
+            return np.zeros(len(at)), np.zeros(len(at))
+        form = other_total * between / (other_games * between + self.sigma2)
+        return self.form_effect[at] - form, between * self.sigma2 / (other_games * between + self.sigma2)
+
     def table(self) -> pd.DataFrame:
         names = [key.split("|", 1) for key in self.form_index]
         frame = pd.DataFrame({"puuid": [n for n, _ in names], "position": [p for _, p in names], "games": self.form_games.astype(np.int32), "form": self.form_effect.astype(np.float32)})
@@ -102,8 +118,16 @@ class History:
         return pd.DataFrame({"position": [p for p, _ in parts], "champion": [c for _, c in parts], "games": self.champion_games.astype(np.int32), "effect": self.champion_effect.astype(np.float32)})
 
 
+def played_pools(names: np.ndarray, positions: np.ndarray, champion: np.ndarray, rows: np.ndarray) -> pd.DataFrame:
+    seated = pd.DataFrame({"puuid": names[rows].ravel(), "position": positions[rows].ravel(), "champion_name": champion[rows].ravel()})
+    return pooled(seated)
+
+
 def champion_pools(settings: Settings) -> pd.DataFrame:
-    seated = pd.read_parquet(settings.processed_dir / "participations.parquet", columns=[*KEY, "champion_name"])
+    return pooled(pd.read_parquet(settings.processed_dir / "participations.parquet", columns=[*KEY, "champion_name"]))
+
+
+def pooled(seated: pd.DataFrame) -> pd.DataFrame:
     return seated.groupby([*KEY, "champion_name"], sort=False).size().rename("games").reset_index()
 
 
@@ -139,7 +163,14 @@ def reading_scales(checked: dict) -> np.ndarray:
 
 
 def pair_games(
-    match_id: np.ndarray, names: np.ndarray, blue: np.ndarray, red: np.ndarray, gold: np.ndarray, expected: np.ndarray, rows: np.ndarray
+    match_id: np.ndarray,
+    names: np.ndarray,
+    blue: np.ndarray,
+    red: np.ndarray,
+    gold: np.ndarray,
+    expected: np.ndarray,
+    rows: np.ndarray,
+    beyond: np.ndarray | None = None,
 ) -> pd.DataFrame:
     parts = []
     for side, other in ((blue, red), (red, blue)):
@@ -158,22 +189,39 @@ def pair_games(
                             "left_position": POSITIONS[first],
                             "right_position": POSITIONS[second],
                             "residual": edge - guess,
+                            **({} if beyond is None else {"left_beyond": beyond[rows, a], "right_beyond": beyond[rows, b]}),
                         }
                     )
                 )
     return pd.concat(parts, ignore_index=True)
 
 
+def without_each_other(games: pd.DataFrame, history: History) -> pd.DataFrame:
+    def both(first: str, second: str) -> np.ndarray:
+        return np.concatenate([games[first].to_numpy(), games[second].to_numpy()])
+
+    overlap, slack = history.apart(both("left", "right"), both("left_position", "right_position"), both("right", "left"), both("left_beyond", "right_beyond"))
+    cut = len(games)
+    return games.drop(columns=["left_beyond", "right_beyond"]).assign(overlap=overlap[:cut] + overlap[cut:], slack=slack[:cut] + slack[cut:])
+
+
 def keyed(games: pd.DataFrame) -> pd.DataFrame:
     first = (games["left"] < games["right"]).to_numpy()
     left, right = games["left"].to_numpy(), games["right"].to_numpy()
     return pd.DataFrame(
-        {"a": np.where(first, left, right), "b": np.where(first, right, left), "match_id": games["match_id"].to_numpy(), "residual": games["residual"].to_numpy()}
+        {
+            "a": np.where(first, left, right),
+            "b": np.where(first, right, left),
+            "match_id": games["match_id"].to_numpy(),
+            "residual": games["residual"].to_numpy(),
+            **{name: games[name].to_numpy() if name in games.columns else 0.0 for name in ("overlap", "slack")},
+        }
     )
 
 
 def halves(pairs: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     ordered = pairs.sort_values(["a", "b", "match_id"], kind="stable")
+    ordered["residual"] += ordered["overlap"]
     grouped = ordered.groupby(["a", "b"], sort=False)
     rank = grouped.cumcount().to_numpy()
     size = grouped["residual"].transform("size").to_numpy()
@@ -184,10 +232,11 @@ def halves(pairs: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
 
 
 def duo_records(pairs: pd.DataFrame, early: pd.Series, late: pd.Series) -> tuple[pd.DataFrame, float, float]:
-    grouped = pairs.groupby(["a", "b"], sort=False)["residual"].agg(["size", "mean"])
+    grouped = pairs.groupby(["a", "b"], sort=False).agg(size=("residual", "size"), mean=("residual", "mean"), overlap=("overlap", "mean"), slack=("slack", "mean"))
     noise = float(pairs["residual"].std())
-    between = max(float(np.cov(early, late)[0, 1]), 0.0) if len(early) > 2 else 0.0
-    grouped["record"] = grouped["mean"] * between / (between + noise**2 / grouped["size"]) if between > 0.0 else 0.0
+    unsure = float(grouped["slack"].reindex(early.index).mean()) if len(early) > 2 else 0.0
+    between = max(float(np.cov(early, late)[0, 1]) - unsure, 0.0) if len(early) > 2 else 0.0
+    grouped["record"] = duo_record(grouped["mean"], grouped["size"], between, noise, grouped["overlap"], grouped["slack"])
     kept = grouped[grouped["size"] >= KEPT_GAMES].reset_index().rename(columns={"size": "games"})
     return kept, float(np.sqrt(between)), noise
 
@@ -243,10 +292,11 @@ def served_totals(
     unique, inverse = np.unique(at_left * len(styles) + at_right, return_inverse=True)
     matrix = saved["matrix"].astype(np.float32)
     gold_sd = float(scores["gold_sd"]) if "gold_sd" in scores else 1.0
+    usual = vectors - role_centres_of(saved, styles["position"].to_numpy())
     fit = np.empty(len(unique))
     for start in range(0, len(unique), CHUNK):
         chunk = unique[start : start + CHUNK]
-        left, right = vectors[chunk // len(styles)], vectors[chunk % len(styles)]
+        left, right = usual[chunk // len(styles)], usual[chunk % len(styles)]
         fit[start : start + CHUNK] = ((left @ matrix) * right).sum(axis=1).astype(np.float64) / (TEAM_PAIRS * matrix.shape[0]) * gold_sd
     pairs = keyed(games.loc[known])
     record = pairs[["a", "b"]].merge(kept[["a", "b", "record"]], on=["a", "b"], how="left")["record"].fillna(0.0).to_numpy()
@@ -266,7 +316,9 @@ def fit_duo_records(settings: Settings | None = None, stream: str = "stream.npz"
     rows = np.flatnonzero(sound)
     fit = np.array(sorted(set(basis["fit"]) & set(rows)))
     test = np.array(sorted(set(basis["test"]) & set(rows)))
-    predicted = seat_predictions(basis["reduced"], rows, blue, red, _npz(settings.model_dir / SEATS_FILE))
+    seats = _npz(settings.model_dir / SEATS_FILE)
+    predicted = seat_predictions(basis["reduced"], rows, blue, red, seats)
+    early_predicted = seat_predictions(basis["reduced"], rows, blue, red, seats, "core_weights")
     del basis
     seated = pd.read_parquet(settings.processed_dir / "participations.parquet", columns=["match_id", "puuid", "champion_name"])
     lookup_champion = seated.set_index(["match_id", "puuid"])["champion_name"]
@@ -275,16 +327,24 @@ def fit_duo_records(settings: Settings | None = None, stream: str = "stream.npz"
     pools = champion_pools(settings)
     signed = signed_residuals(gold, predicted, blue, red, rows)
     core, check = validation_split(fit)
-    validated = held_out(gold, predicted, blue, red, check, positions, names, champion, History(positions, names, champion, signed, core, pools))
-    checked = held_out(gold, predicted, blue, red, test, positions, names, champion, History(positions, names, champion, signed, fit, pools))
+
+    def known_from(some):
+        return played_pools(names, positions, champion, some)
+
+    signed_early = signed_residuals(gold, early_predicted, blue, red, core)
+    validated = held_out(gold, early_predicted, blue, red, check, positions, names, champion, History(positions, names, champion, signed_early, core, known_from(core)))
+    checked = held_out(gold, predicted, blue, red, test, positions, names, champion, History(positions, names, champion, signed, fit, known_from(fit)))
+    del early_predicted, signed_early
     history = History(positions, names, champion, signed, rows, pools)
-    extra = np.zeros(gold.shape)
+    extra, beyond = np.zeros(gold.shape), np.zeros(gold.shape)
     for k in range(len(POSITIONS)):
         for side in (blue, red):
             where = side[rows, k]
-            extra[rows, where] = history.form(names[rows, where], positions[rows, where]) + history.champion_played(positions[rows, where], champion[rows, where])
-    games = pair_games(match_id, names, blue, red, gold, predicted + extra, rows)
-    del predicted, extra, signed
+            played = history.champion_played(positions[rows, where], champion[rows, where])
+            extra[rows, where] = history.form(names[rows, where], positions[rows, where]) + played
+            beyond[rows, where] = signed[rows, where] - played
+    games = without_each_other(pair_games(match_id, names, blue, red, gold, predicted + extra, rows, beyond), history)
+    del predicted, extra, signed, beyond
     pairs = keyed(games)
     early, late = halves(pairs)
     kept, spread, noise = duo_records(pairs, early, late)
@@ -314,7 +374,7 @@ def fit_duo_records(settings: Settings | None = None, stream: str = "stream.npz"
         noise=noise,
         minute=settings.target_minute,
     )
-    kept[["a", "b", "games", "mean", "record"]].astype({"games": np.int32, "mean": np.float32, "record": np.float32}).to_parquet(
+    kept[["a", "b", "games", "mean", "record", "overlap", "slack"]].astype({"games": np.int32, **{name: np.float32 for name in ("mean", "record", "overlap", "slack")}}).to_parquet(
         settings.model_dir / DUO_RECORDS, index=False
     )
     report = {

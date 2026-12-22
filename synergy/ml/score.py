@@ -19,6 +19,7 @@ from .serving import adopt_player, custom_residuals, duo_between, hinge_between,
 
 logger = logging.getLogger(__name__)
 
+SETTLED_SECONDS = 3600.0
 STYLE_COLUMNS = [f"style_{name}" for name in STYLE_NAMES]
 STYLE_SUFFIXES = ("_pct", "_var")
 UNINFORMATIVE = (
@@ -174,7 +175,7 @@ class SynergyService:
 
     def _adopt_fresh(self, profile: dict, vectors: dict) -> pd.Series | None:
         made, served = vectors.get("run"), self.settings.served_run()
-        if served and made and made > served:
+        if served and made and made != served and self._after_serving(made, served, int(profile.get("evaluated_at", 0) or 0)):
             logger.info("the evaluation of %s was made for run %s, newer than the served %s", str(profile["puuid"])[:8], made, served)
             return None
         try:
@@ -186,6 +187,10 @@ class SynergyService:
             if self.on_stale is not None:
                 self.on_stale(profile["puuid"])
             return None
+
+    def _after_serving(self, made: str, served: str, evaluated: int) -> bool:
+        since = self.settings.served_since()
+        return made > served if since is None else evaluated > since + SETTLED_SECONDS
 
     def _adopt(self, profile: dict, vectors: dict) -> pd.Series:
         row = profile_row(profile)

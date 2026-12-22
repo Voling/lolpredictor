@@ -258,6 +258,14 @@ def write_vectors(model_dir: Path, processed_dir: Path) -> Path | None:
     return target
 
 
+def role_centres_of(saved: dict, positions: np.ndarray) -> np.ndarray:
+    if "role_centres" not in saved:
+        return np.zeros((len(positions), saved["matrix"].shape[0]), dtype=np.float32)
+    names = pd.Index([str(name) for name in saved["role_positions"]])
+    at = names.get_indexer(np.asarray(positions).astype(str))
+    return np.where((at >= 0)[:, None], saved["role_centres"][at], 0.0).astype(np.float32)
+
+
 def _matrix(settings: Settings) -> dict | None:
     return cached(settings.served_model_dir / MATRIX_FILE, "npz", _npz)
 
@@ -452,7 +460,8 @@ def pair_between(
     a, b = seat_a[0], seat_b[0]
     matrix = saved["matrix"]
     dim = matrix.shape[0]
-    terms = np.outer(a, b) * matrix / (TEAM_PAIRS * dim)
+    usual_a, usual_b = role_centres_of(saved, np.array([left_position, right_position]))
+    terms = np.outer(a - usual_a, b - usual_b) * matrix / (TEAM_PAIRS * dim)
     value = float(terms.sum())
     strongest = np.argsort(-np.abs(terms).ravel())[:DRIVERS]
     reliable = _informative(settings)
@@ -495,26 +504,36 @@ def pair_between(
     }
 
 
-def _record_index(path: Path) -> dict[tuple[str, str], tuple[int, float, float]]:
-    table = pd.read_parquet(path, columns=["a", "b", "games", "mean", "record"])
+def _record_index(path: Path) -> dict[tuple[str, str], tuple[int, float, float, float, float]]:
+    table = pd.read_parquet(path)
+    for name in ("overlap", "slack"):
+        if name not in table.columns:
+            table[name] = 0.0
     return {
-        (a, b): (int(games), float(mean), float(record))
-        for a, b, games, mean, record in zip(table["a"], table["b"], table["games"], table["mean"], table["record"])
+        (a, b): (int(games), float(mean), float(record), float(overlap), float(slack))
+        for a, b, games, mean, record, overlap, slack in zip(*(table[name] for name in ("a", "b", "games", "mean", "record", "overlap", "slack")))
     }
 
 
 def record_between(left: str, right: str, settings: Settings | None = None, extra: list[float] | tuple[float, ...] = ()) -> dict:
     settings = settings or get_settings()
     records = cached(settings.served_model_dir / DUO_RECORDS, "records", _record_index)
-    games, mean, gold = (records or {}).get((left, right) if left < right else (right, left), (0, 0.0, 0.0))
+    games, mean, gold, overlap, slack = (records or {}).get((left, right) if left < right else (right, left), (0, 0.0, 0.0, 0.0, 0.0))
     report = cached(settings.served_model_dir / DUO_REPORT, "json", _json) if extra else None
     counted = 0
     if report and float(report.get("spread", 0.0)) > 0.0 and float(report.get("noise", 0.0)) > 0.0:
         between, noise = float(report["spread"]) ** 2, float(report["noise"])
         counted = len(extra)
         pooled = (mean * games + float(sum(extra))) / (games + counted)
-        gold = pooled * between / (between + noise**2 / (games + counted))
+        gold = duo_record(pooled, games + counted, between, noise, overlap, slack)
     return {"gold": round(gold, 1), "games": games + counted, "customs": counted}
+
+
+def duo_record(mean, games, between: float, noise: float, overlap=0.0, slack=0.0):
+    if between <= 0.0:
+        return 0.0 * mean
+    trusted = between + slack
+    return (mean + overlap) * trusted / (trusted + noise**2 / games) - overlap
 
 
 def _expected(loaded, puuid: str, position: str, settings: Settings) -> float:

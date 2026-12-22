@@ -10,11 +10,15 @@ from synergy.ml.dataset import (
     PHI_COLUMNS,
     STYLE_NAMES,
     build_pair_dataset,
+    PAIR_HISTORY_SOURCE,
     build_team_dataset,
+    canonical_pairs,
     leave_one_out,
+    pair_history_features,
+    phi_from_styles,
     player_context,
 )
-from synergy.ml.model import SynergyModel
+from synergy.ml.model import SynergyModel, TrainingReport
 from synergy.ml.score import SynergyService, UnknownPlayer
 
 
@@ -114,9 +118,11 @@ def test_sparse_players_are_shrunk_to_the_population_average(tables):
     participations = tables["participations"]
     context, _ = player_context(participations, shrinkage_k=5.0)
     counts = context.groupby("puuid")["puuid"].transform("count")
-    single = context[counts == 1]
-    if not single.empty:
-        assert (single[[f"loo_style_{name}" for name in STYLE_NAMES]].abs() < 1e-9).all().all()
+    once = participations.drop(index=participations.index[(participations["puuid"] == participations["puuid"].iloc[0]).to_numpy()][1:])
+    alone, _ = player_context(once, shrinkage_k=5.0)
+    single = alone[alone.groupby("puuid")["puuid"].transform("count") == 1]
+    assert len(single) >= 1
+    assert (single[[f"loo_style_{name}" for name in STYLE_NAMES]].abs() < 1e-9).all().all()
     heavy = context[counts >= 20]
     assert heavy[[f"loo_style_{name}" for name in STYLE_NAMES]].abs().to_numpy().max() > 0.05
 
@@ -172,3 +178,85 @@ def test_the_feature_set_has_no_exact_linear_dependency(tables):
         for position in dead
     ]
     assert not len(dead), f"feature columns are linearly dependent: {offenders}"
+
+
+def test_a_players_context_and_a_pairs_history_never_carry_the_match_they_describe(tables):
+    # given
+    participations = tables["participations"].reset_index(drop=True)
+    pairs = tables["pairs"].reset_index(drop=True)
+    counts = participations.groupby("puuid")["puuid"].transform("size")
+    row = int(np.flatnonzero(counts >= 5)[0])
+    numeric = participations.select_dtypes("number").columns.difference(["team_id", "queue_id", "season"])
+    changed = participations.copy()
+    changed[numeric] = changed[numeric].astype(float)
+    changed.loc[row, numeric] = changed.loc[row, numeric] * 3.0 + 7.0
+    keyed = canonical_pairs(pairs)["pair_key"]
+    source = [column for column in PAIR_HISTORY_SOURCE if column in pairs.columns]
+    pair_row = int(np.flatnonzero(keyed.groupby(keyed).transform("size") >= 3)[0])
+    changed_pairs = pairs.copy()
+    changed_pairs[source] = changed_pairs[source].astype(float)
+    changed_pairs.loc[pair_row, source] += 50.0
+    loo = [f"loo_style_{name}" for name in STYLE_NAMES]
+
+    # when
+    before, stats = player_context(participations)
+    after, _ = player_context(changed, stats)
+    history, later = pair_history_features(pairs), pair_history_features(changed_pairs)
+
+    # then
+    same = before["puuid"] == before.loc[row, "puuid"]
+    same[row] = False
+    assert np.allclose(before.loc[row, loo].to_numpy(dtype=float), after.loc[row, loo].to_numpy(dtype=float))
+    assert not np.allclose(before.loc[same, loo].to_numpy(dtype=float), after.loc[same, loo].to_numpy(dtype=float))
+    assert source and np.allclose(history.loc[pair_row], later.loc[pair_row])
+    partners = (keyed == keyed[pair_row]).to_numpy()
+    partners[pair_row] = False
+    assert not np.allclose(history[partners], later[partners])
+
+
+def test_pair_features_read_the_same_from_either_player():
+    # given
+    left, right = np.random.default_rng(1).normal(size=(2, 4, len(STYLE_NAMES)))
+
+    # when
+    forward, backward = phi_from_styles(left, right), phi_from_styles(right, left)
+
+    # then
+    assert forward.abs().to_numpy().sum() > 0
+    pd.testing.assert_frame_equal(forward, backward)
+
+
+def test_team_features_are_blue_less_red(tables):
+    # given
+    features, controls, _ = build_pair_dataset(tables["participations"], tables["pairs"])
+    column = PHI_COLUMNS[0]
+
+    # when
+    X, won, _ = build_team_dataset(features, controls)
+
+    # then
+    match = X.index[0]
+    rows = features[features["match_id"] == match]
+    blue, red = (rows[rows["team_id"] == team] for team in (100, 200))
+    assert np.isclose(X.loc[match, column], blue[column].sum() - red[column].sum())
+    assert won[0] == int(blue["win"].iloc[0])
+
+
+def _advantage_report(signal: float):
+    rng = np.random.default_rng(6)
+    index = pd.Index([f"m{row}" for row in range(300)])
+    phi = pd.DataFrame(rng.normal(size=(300, 40)), index=index, columns=[f"phi{column}" for column in range(40)])
+    side = pd.DataFrame(rng.normal(size=(300, 20)), index=index, columns=[f"side{column}" for column in range(20)])
+    target = pd.Series(rng.normal(size=300) + signal * phi["phi0"], index=index)
+    model, report = SynergyModel(), TrainingReport()
+    model._fit_advantage(report, phi, phi, side, target, 5)
+    return report
+
+
+def test_gold_dealt_out_at_random_never_scores_above_zero_on_held_out_matches():
+    # when
+    nothing, real = _advantage_report(0.0), _advantage_report(1.0)
+
+    # then
+    assert nothing.advantage_base_r2 < 0.05 and nothing.advantage_full_r2 < 0.05
+    assert real.advantage_gain > 0.2 and real.advantage_nulls_above == 0

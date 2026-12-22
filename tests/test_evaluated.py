@@ -6,6 +6,7 @@ import pandas as pd
 from synergy.api.evaluate import EVAL, NAMES, READY
 from synergy.ml import serving
 from synergy.ml.evaluated import EvaluatedPlayers, pool_effect, profile_row, seats_of
+from synergy.ml.score import SETTLED_SECONDS
 from synergy.ml.serving import CHAMPION_EFFECTS, adopt_player, duo_between, position_profile
 
 START = 1_790_000_000.0
@@ -314,3 +315,24 @@ def test_an_evaluation_from_a_newer_run_waits_for_this_instance_to_load_that_run
 
     # then
     assert row["games"] == 5 and "evaluated" not in service.profiles.columns and asked == []
+
+
+def test_an_evaluation_from_another_run_is_judged_by_when_the_served_run_was_published_not_by_its_name(serving_settings, tmp_path):
+    # given
+    columns = ["tend_dive_tmb_own", "rsp_kill_ours_near_converged"]
+    evaluated = 100
+
+    def asked_with(published, folder):
+        serving_settings.pointer_path.parent.mkdir(parents=True, exist_ok=True)
+        serving_settings.pointer_path.write_text(json.dumps({"run": "snapshot-b", "since": published}), encoding="utf-8")
+        service, asked = _stamped_service(serving_settings, tmp_path / folder, _stamped(columns, "snapshot-c"))
+        service.resolve("Alpha#NA1")
+        return asked
+
+    # when
+    published_after_the_evaluation = asked_with(evaluated + 60.0, "after")
+    published_long_before_it = asked_with(evaluated - 2 * SETTLED_SECONDS, "before")
+
+    # then
+    assert published_after_the_evaluation == ["a"]
+    assert published_long_before_it == []

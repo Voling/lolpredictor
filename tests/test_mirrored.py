@@ -1,7 +1,10 @@
 import numpy as np
 import pandas as pd
 
+from synergy.config import Settings
 from synergy.features.positions import POSITIONS
+from synergy.ml import mirrored
+from synergy.ml.gold import TEAM_PAIRS
 from synergy.ml.mirrored import (
     Board,
     calibration,
@@ -87,9 +90,11 @@ def test_pair_rows_carry_the_two_seats_against_their_mirrors():
     rows = pair_design(board, projection, np.arange(4), upper)
 
     # then
-    assert rows.additive.shape == (40, 6) and rows.products.shape == (40, 6) and rows.target.shape == (40,)
+    assert rows.additive.shape == (40, 6 + 5 * 3) and rows.products.shape == (40, 6) and rows.target.shape == (40,)
     assert np.allclose(rows.target[0], board.gold[0, 0] + board.gold[0, 1] - board.gold[0, 5] - board.gold[0, 6])
-    assert np.allclose(rows.additive[0], board.reduced[0, 0] + board.reduced[0, 1] - board.reduced[0, 5] - board.reduced[0, 6])
+    assert np.allclose(rows.additive[0, :6], board.reduced[0, 0] + board.reduced[0, 1] - board.reduced[0, 5] - board.reduced[0, 6])
+    top, jungle = ((board.reduced[0, seat] - board.reduced[0, seat + 5]) @ projection for seat in (0, 1))
+    assert np.allclose(rows.additive[0, 6:], np.concatenate([top, jungle, np.zeros(9)]), atol=1e-5)
     assert rows.depth.tolist() == [4] * 40
     assert rows.premade[0] and not rows.premade[4]
 
@@ -189,3 +194,118 @@ def test_the_penalty_is_chosen_on_validation_rows_and_the_final_fit_uses_every_f
     assert found["penalty"] < 1e6 and found["validation"] > 0.2
     assert np.allclose(found["weights"], direct, atol=1e-2) and abs(found["middle"] - pooled) < 1e-9
     assert not np.allclose(found["weights"], found["core"], atol=1e-3)
+
+
+def _world(seed, matches=1500, dim=4, noise=300.0, own=300.0, pairing=0.0, role_shift=1.0):
+    rng, truth = np.random.default_rng(seed), np.random.default_rng(99)
+    raw = rng.normal(size=(matches, 10, dim))
+    shifts = truth.normal(size=(5, dim)) * role_shift
+    cells = raw + np.concatenate([shifts, shifts])
+    cells = (cells - cells.reshape(-1, dim).mean(axis=0)) / cells.reshape(-1, dim).std(axis=0)
+    weights, between = truth.normal(size=(5, dim)), truth.normal(size=(dim, dim))
+    weights /= np.linalg.norm(weights, axis=1, keepdims=True)
+    gold = rng.normal(size=(matches, 10)) * noise
+    for seat in range(10):
+        gold[:, seat] += own * (cells[:, seat] @ weights[seat % 5])
+    for side in (0, 5):
+        for a in range(5):
+            for b in range(a + 1, 5):
+                together = np.einsum("ni,ij,nj->n", raw[:, a + side], between + between.T, raw[:, b + side])
+                for seat in (a, b):
+                    gold[:, seat + side] += pairing * together / together.std() / 2.0
+    return cells.astype(np.float32), gold
+
+
+def _loaded(monkeypatch, tmp_path, cells, gold):
+    matches, _, dim = cells.shape
+    order = np.random.default_rng(0).permutation(matches)
+    cut = int(matches * 0.8)
+    basis = {
+        "match_id": np.array([f"m{row:05d}" for row in range(matches)]),
+        "seat_puuid": np.array([[f"p{row}_{seat}" for seat in range(10)] for row in range(matches)]),
+        "seat_side": np.array([[1] * 5 + [0] * 5] * matches),
+        "seat_position": np.array([list(POSITIONS) * 2] * matches),
+        "columns": [f"c{column}" for column in range(dim)],
+        "reduced": cells,
+        "centre": np.zeros(dim),
+        "spread": np.ones(dim),
+        "raw": gold.sum(axis=1),
+        "fit": order[:cut],
+        "test": order[cut:],
+    }
+    monkeypatch.setattr(mirrored, "_basis", lambda *args, **named: dict(basis))
+    monkeypatch.setattr(mirrored, "seat_gold", lambda *args, **named: gold)
+    monkeypatch.setattr(mirrored, "premade_pairs", lambda settings: set())
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    return settings, basis
+
+
+def test_a_real_pairing_is_found_and_the_saved_matrix_serves_it_at_its_full_size(monkeypatch, tmp_path):
+    # given
+    cells, gold = _world(1, pairing=300.0)
+    settings, basis = _loaded(monkeypatch, tmp_path, cells, gold)
+
+    # when
+    report = mirrored.fit_mirrored(settings, components=4, device="cpu")
+    with np.load(settings.model_dir / "interaction_matrix.npz") as data:
+        matrix, centres = data["matrix"], data["role_centres"]
+
+    # then
+    test, served = basis["test"], []
+    for a in range(5):
+        for b in range(a + 1, 5):
+            sides = [
+                np.einsum("ni,ij,nj->n", cells[test, a + side] - centres[a], matrix, cells[test, b + side] - centres[b]) / (TEAM_PAIRS * 4)
+                for side in (0, 5)
+            ]
+            served.append(sides[0] - sides[1])
+    assert report["informative"] is True and len(report["shuffled"]) == 20
+    assert np.isclose(np.concatenate(served).std(), report["interaction_spread"], rtol=0.01)
+    assert report["interaction_spread"] > 200.0
+
+
+def test_players_who_only_play_their_own_role_well_are_not_mistaken_for_a_pairing(monkeypatch, tmp_path):
+    # given
+    settings, _ = _loaded(monkeypatch, tmp_path, *_world(2, pairing=0.0, noise=600.0, own=600.0, role_shift=1.5))
+
+    # when
+    report = mirrored.fit_mirrored(settings, components=4, device="cpu")
+
+    # then
+    assert report["cells_alone"] > 0.2
+    assert report["informative"] is False
+
+
+def test_gold_dealt_out_at_random_gives_no_seat_reading_and_a_real_one_is_recovered(monkeypatch, tmp_path):
+    # given
+    cells, gold = _world(3)
+    random_gold = np.random.default_rng(8).normal(size=gold.shape) * 500.0
+
+    # when
+    settings, _ = _loaded(monkeypatch, tmp_path / "real", cells, gold)
+    real = mirrored.fit_positions(settings)
+    settings, _ = _loaded(monkeypatch, tmp_path / "random", cells, random_gold)
+    nothing = mirrored.fit_positions(settings)
+
+    # then
+    assert min(real["held_out"].values()) > 0.2
+    assert max(nothing["held_out"].values()) < 0.05
+
+
+def test_the_held_out_matches_never_reach_the_seat_weights(monkeypatch, tmp_path):
+    # given
+    cells, gold = _world(4, matches=600)
+    settings, basis = _loaded(monkeypatch, tmp_path / "before", cells, gold)
+    changed = gold.copy()
+    changed[basis["test"]] = np.random.default_rng(5).normal(size=(len(basis["test"]), 10)) * 9000.0
+
+    # when
+    mirrored.fit_positions(settings)
+    first = np.load(settings.model_dir / "seat_weights.npz")
+    settings, _ = _loaded(monkeypatch, tmp_path / "after", cells, changed)
+    mirrored.fit_positions(settings)
+    second = np.load(settings.model_dir / "seat_weights.npz")
+
+    # then
+    assert np.allclose(first["weights"], second["weights"]) and np.allclose(first["scale"], second["scale"])

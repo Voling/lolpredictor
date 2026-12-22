@@ -2,7 +2,20 @@ import numpy as np
 import pandas as pd
 
 from synergy.features.positions import POSITIONS
-from synergy.ml.duos import History, duo_records, halves, held_out, keyed, served_totals, shrunk, signed_residuals, split_half
+from synergy.ml.duos import (
+    History,
+    duo_records,
+    halves,
+    held_out,
+    keyed,
+    pair_games,
+    played_pools,
+    served_totals,
+    shrunk,
+    signed_residuals,
+    split_half,
+    without_each_other,
+)
 from synergy.ml.mirrored import validation_split
 
 
@@ -170,3 +183,67 @@ def test_the_validation_rows_are_an_eighth_of_the_fit_rows_and_never_touch_the_r
     assert not set(core) & set(check) and set(core) | set(check) == set(rows)
     assert (np.diff(core) > 0).all() and (np.diff(check) > 0).all()
     assert np.array_equal(core, again)
+
+
+def _paired_corpus(tau: float, seed: int = 0, players: int = 300, games: int = 60, together: float = 0.6):
+    rng = np.random.default_rng(seed)
+    matches = players * games // 2
+    who = np.stack([(rng.permutation(matches * 2) % players).reshape(matches, 2) for _ in range(5)], axis=1)
+    who[:, 2] = np.where(rng.random((matches, 2)) < together, who[:, 1], who[:, 2])
+    who = who[~(who[:, :, 0] == who[:, :, 1]).any(axis=1)]
+    skill, pairing = rng.normal(size=(5, players)) * 200.0, rng.normal(size=players) * tau
+    gold = np.stack([skill[k][who[:, k]] for k in range(5)], axis=1) + 1200.0 * rng.normal(size=who.shape)
+    for k in (1, 2):
+        gold[:, k] += np.where(who[:, 1] == who[:, 2], pairing[who[:, 1]], 0.0) / 2.0
+    label = np.array([[f"{position}{player:03d}" for player in range(players)] for position in POSITIONS], dtype=object)
+    names = np.concatenate([np.stack([label[k][who[:, k, side]] for k in range(5)], axis=1) for side in (0, 1)], axis=1)
+    return label, names, np.concatenate([gold[:, :, 0], gold[:, :, 1]], axis=1), skill, pairing
+
+
+def _records_of(tau: float):
+    label, names, gold, skill, pairing = _paired_corpus(tau)
+    rows = np.arange(len(gold))
+    positions, champion = np.array([list(POSITIONS) * 2] * len(gold), dtype=object), np.full(names.shape, "one", dtype=object)
+    blue, red = np.tile(np.arange(5), (len(gold), 1)), np.tile(np.arange(5, 10), (len(gold), 1))
+    signed = signed_residuals(gold, np.zeros_like(gold), blue, red, rows)
+    history = History(positions, names, champion, signed, rows, played_pools(names, positions, champion, rows))
+    expected = history.form(names.ravel(), positions.ravel()).reshape(names.shape)
+    match_id = np.array([f"m{row:06d}" for row in rows])
+    pairs = keyed(without_each_other(pair_games(match_id, names, blue, red, gold, expected, rows, signed), history))
+    kept, spread, _ = duo_records(pairs, *halves(pairs))
+    record = kept.set_index(["a", "b"])["record"]
+    found = np.array([record.get((label[1][player], label[2][player]), 0.0) for player in range(len(pairing))])
+    served = found + sum(history.form(label[k], np.full(len(pairing), POSITIONS[k], dtype=object)) for k in (1, 2))
+    return served, skill[1] + skill[2] + pairing, spread
+
+
+def test_a_duo_that_wins_gold_together_keeps_its_record_even_when_most_of_its_games_are_shared():
+    # when
+    served, truth, spread = _records_of(400.0)
+    _, _, nothing = _records_of(0.0)
+
+    # then
+    assert 300.0 < spread < 520.0 and nothing < 150.0
+    assert 0.85 < np.polyfit(served, truth, 1)[0] < 1.15
+
+
+def test_form_without_the_partner_leaves_out_exactly_the_games_they_shared():
+    # given
+    positions, names, champion, blue, red, gold = _corpus()
+    rows = np.arange(len(gold))
+    signed = signed_residuals(gold, np.zeros_like(gold), blue, red, rows)
+    history = History(positions, names, champion, signed, rows, played_pools(names, positions, champion, rows))
+    beyond = signed - history.champion_played(positions.ravel(), champion.ravel()).reshape(names.shape)
+    shared = names[:, 0] == "TOP1"
+    shared &= names[:, 1] == "JUNGLE1"
+
+    # when
+    difference, _ = history.apart(names[shared, 0], positions[shared, 0], names[shared, 1], beyond[shared, 0])
+
+    # then
+    everything = np.concatenate([beyond[:, side][names[:, side] == "TOP1"] for side in (0, 5)])
+    rest = everything.sum() - beyond[shared, 0].sum()
+    between = history.form_tau**2
+    expected = rest * between / ((len(everything) - shared.sum()) * between + history.sigma2)
+    assert shared.sum() > 0
+    assert np.allclose(difference, history.form(np.array(["TOP1"]), np.array(["TOP"]))[0] - expected)

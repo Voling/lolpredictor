@@ -1,6 +1,7 @@
 import json
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -171,6 +172,15 @@ class Settings:
         try:
             return json.loads(self.pointer_path.read_text(encoding="utf-8")).get("run")
         except (OSError, ValueError, AttributeError):
+            return None
+
+    def served_since(self) -> float | None:
+        try:
+            pointer = json.loads(self.pointer_path.read_text(encoding="utf-8"))
+            if "since" in pointer:
+                return float(pointer["since"])
+            return datetime.fromisoformat(pointer["promoted"]).timestamp()
+        except (OSError, ValueError, TypeError, KeyError):
             return None
 
     def _served(self, kind: str, fallback: Path) -> Path:

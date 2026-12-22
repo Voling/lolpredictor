@@ -1,5 +1,8 @@
 import numpy as np
+import pandas as pd
 
+from synergy.config import Settings
+from synergy.ml import interaction
 from synergy.ml.interaction import (
     TEAM_PAIRS,
     TEAM_SIZE,
@@ -158,3 +161,43 @@ def test_a_match_with_any_seat_missing_a_position_is_dropped_from_the_fit():
 
     # then
     assert keep.tolist() == [True, False, False]
+
+
+def test_the_basis_holds_out_matches_the_fit_never_saw_and_scales_on_the_fit_alone(monkeypatch, tmp_path):
+    # given
+    matches = 50
+    rng = np.random.default_rng(2)
+    match_id = np.array([f"m{row}" for row in range(matches)], dtype=object)
+    encoding = rng.normal(size=(matches, 10, 3)).astype(np.float32)
+    positions = np.array([["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"] * 2] * matches, dtype=object)
+    positions[4, 2] = interaction.UNKNOWN
+    gold = pd.Series(rng.normal(size=matches), index=match_id).drop("m7")
+
+    def loaded(values):
+        return {
+            "match_id": match_id,
+            "seat_puuid": np.array([[f"p{row}_{seat}" for seat in range(10)] for row in range(matches)], dtype=object),
+            "seat_side": np.array([[1, 0] * 5] * matches),
+            "columns": ["x", "y", "z"],
+            "encoding": values.copy(),
+        }
+
+    monkeypatch.setattr(interaction, "seat_positions", lambda *args: positions)
+    monkeypatch.setattr(interaction, "team_advantage", lambda settings: gold)
+    monkeypatch.setattr(interaction, "seat_matrix", lambda *args: loaded(encoding))
+    settings = Settings(data_dir=tmp_path)
+
+    # when
+    basis = interaction._basis(settings, "stream.npz", 0, "walk")
+    kept = np.array([int(name[1:]) for name in basis["match_id"]])
+    changed = encoding.copy()
+    changed[kept[basis["test"]]] += 500.0
+    monkeypatch.setattr(interaction, "seat_matrix", lambda *args: loaded(changed))
+    again = interaction._basis(settings, "stream.npz", 0, "walk")
+
+    # then
+    fit, test = set(basis["fit"]), set(basis["test"])
+    assert not fit & test and fit | test == set(range(48)) and len(test) > 0
+    assert not {4, 7} & set(kept)
+    assert np.allclose(basis["raw"], gold.reindex(basis["match_id"]).to_numpy())
+    assert np.allclose(basis["centre"], again["centre"]) and np.allclose(basis["spread"], again["spread"])

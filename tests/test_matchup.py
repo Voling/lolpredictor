@@ -46,9 +46,21 @@ def test_lane_pairs_matches_opposing_teams_only():
 
 def test_matchup_edge_is_leave_one_out():
     frame = build_participations()
-    edges = matchup_edges(frame)
+    top = frame.index[(frame["position"] == "TOP") & (frame["team_id"] == 100)][0]
+    frame.loc[top, "champion_name"] = "Teemo"
+    changed = frame.copy()
+    other = frame.index[(frame["position"] == "TOP") & (frame["team_id"] == 100)][1]
+    changed.loc[other, "e_gold_at_15"] += 4000.0
+
+    edges = matchup_edges(frame).set_index(["match_id", "puuid"])
+    after = matchup_edges(changed).set_index(["match_id", "puuid"])
     single = edges[edges["matchup_games"] == 1]
-    assert (single["edge"] == 0.0).all()
+    assert len(single) >= 1 and (single["edge"] == 0.0).all()
+
+    own = (frame.loc[other, "match_id"], frame.loc[other, "puuid"])
+    shift = after["total_edge"] - edges["total_edge"]
+    same = edges.index[(edges["champion_name"] == edges.loc[own, "champion_name"]) & (edges["position"] == "TOP")].drop([own])
+    assert shift[own] < 0.0 < shift[same].median()
 
 
 def test_edge_recovers_a_planted_counter():

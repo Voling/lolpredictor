@@ -18,6 +18,7 @@ from ..deep.stream import SEATS
 from ..deep.walk import MatchWalk, batches
 from ..features.positions import KEY, UNKNOWN
 from .gold import TEAM_PAIRS, TEAM_SIZE, team_advantage
+from .serving import role_centres_of
 
 SOURCES = ("style", "walk")
 BASIS = "basis"
@@ -548,13 +549,13 @@ def pair_scores(
     settings: Settings | None = None, stream: str = "stream.npz", source: str = "style", basis: dict | None = None
 ) -> pd.DataFrame:
     settings = settings or get_settings()
-    matrix = _saved(settings)["matrix"]
+    saved = _saved(settings)
     basis = basis if basis is not None else _basis(settings, stream, SEED, source)
-    frames = [_side_pairs(basis, matrix, side) for side in (1, 0)]
+    frames = [_side_pairs(basis, saved["matrix"], side, saved) for side in (1, 0)]
     return pd.concat(frames, ignore_index=True)
 
 
-def _side_pairs(basis: dict, matrix: np.ndarray, side: int) -> pd.DataFrame:
+def _side_pairs(basis: dict, matrix: np.ndarray, side: int, saved: dict | None = None) -> pd.DataFrame:
     reduced = basis["reduced"]
     dim = matrix.shape[0]
     left, right = np.triu_indices(TEAM_SIZE, k=1)
@@ -564,6 +565,9 @@ def _side_pairs(basis: dict, matrix: np.ndarray, side: int) -> pd.DataFrame:
     for start in range(0, len(reduced), CHUNK_MATCHES):
         stop = min(start + CHUNK_MATCHES, len(reduced))
         team = np.asarray(reduced[start:stop])[np.arange(stop - start)[:, None], seated[start:stop]].astype(np.float64)
+        if saved is not None:
+            places = basis["seat_position"][start:stop][np.arange(stop - start)[:, None], seated[start:stop]]
+            team = team - role_centres_of(saved, places.ravel()).reshape(team.shape)
         scored[start:stop] = np.einsum("bpj,bqj->bpq", team @ matrix, team) / (TEAM_PAIRS * dim)
     puuids, positions = basis["seat_puuid"][rows, seated], basis["seat_position"][rows, seated]
     return pd.DataFrame(

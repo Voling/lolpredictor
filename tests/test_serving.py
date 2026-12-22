@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from synergy.config import Settings
+from synergy.features.describe import situation_of
 from synergy.ml import serving
 from synergy.ml.serving import (
     NAMES_TABLE,
@@ -17,6 +18,7 @@ from synergy.ml.serving import (
     NoGamesInPosition,
     cached,
     duo_between,
+    duo_record,
     known_names,
     GRID,
     VECTORS_FILE,
@@ -446,3 +448,55 @@ def test_a_cell_on_which_players_do_not_differ_is_never_a_standout():
     # then
     assert [entry["cell"] for entry in reading["distinctive"]] == ["rsp_kill_ours_far_converged"]
     assert reading["distinctive"][0]["percentile"] == 94.9
+
+
+def _replaced(settings, name, **changed):
+    path = settings.model_dir / name
+    with np.load(path, allow_pickle=True) as data:
+        saved = {key: data[key] for key in data.files}
+    np.savez(path, **{**saved, **changed})
+
+
+def test_each_side_of_a_pair_is_read_through_its_own_cells_when_the_matrix_links_different_ones(serving_settings):
+    # given
+    _replaced(serving_settings, "interaction_matrix.npz", matrix=np.array([[0.0, 1.0], [1.0, 0.0]]))
+
+    # when
+    forward = pair_between("a", "TOP", "c", "MIDDLE", serving_settings)
+    backward = pair_between("c", "MIDDLE", "a", "TOP", serving_settings)
+
+    # then
+    driver = forward["drivers"][0]
+    assert driver["left"] == "tend_dive_tmb_own" and driver["right"] == "rsp_kill_ours_near_converged"
+    assert np.isclose(driver["contribution"], 1.0 / 20.0) and np.isclose(forward["synergy"], 1.0 / 20.0)
+    assert (backward["drivers"][0]["left"], backward["drivers"][0]["right"]) == (driver["right"], driver["left"])
+    assert np.isclose(backward["synergy"], forward["synergy"])
+    assert [row["situation"] for row in forward["reading"]["left"]["situations"]] == [situation_of("tend_dive_tmb_own")]
+    assert [row["situation"] for row in forward["reading"]["right"]["situations"]] == [situation_of("rsp_kill_ours_near_converged")]
+
+
+def test_the_fit_reads_each_player_against_the_usual_player_of_their_position(serving_settings):
+    # given
+    centres = np.zeros((5, 2))
+    centres[0] = [1.0, 0.0]
+    _replaced(serving_settings, "interaction_matrix.npz", role_centres=centres, role_positions=np.array(["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]))
+
+    # when
+    usual_top = pair_between("a", "TOP", "b", "JUNGLE", serving_settings)
+    others = pair_between("a", "JUNGLE", "c", "MIDDLE", serving_settings)
+
+    # then
+    assert usual_top["synergy"] == 0.0
+    assert np.isclose(others["synergy"], -1.0 / 20.0)
+
+
+def test_a_record_counts_the_partners_games_that_already_sit_in_each_players_form():
+    # when
+    apart = duo_record(100.0, 10, between=200.0**2, noise=1000.0)
+    mostly_shared = duo_record(100.0, 10, between=200.0**2, noise=1000.0, overlap=80.0, slack=100.0**2)
+    nothing = duo_record(100.0, 10, between=0.0, noise=1000.0, overlap=80.0, slack=100.0**2)
+
+    # then
+    assert np.isclose(apart, 100.0 * 4.0 / 14.0)
+    assert np.isclose(mostly_shared, 180.0 * 5.0 / 15.0 - 80.0)
+    assert nothing == 0.0
