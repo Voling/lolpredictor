@@ -2,9 +2,9 @@
 
 Asks whether a pair of players has an effect beyond the two players individually. One
 observation per match, both teams entering as a difference, in
-[gold.py](../synergy/ml/gold.py) on the minute 15 outcomes. The `win` row below is kept as
+[gold.py](../synergy/ml/gold.py) on the minute 15 outcomes (the served model now targets minute 20). The `win` row below is kept as
 the record of why end of game results were retired as a target; the module that fitted it is
-gone and nothing trains on `win` any more:
+gone and `win` now only prices objectives in gold:
 
 ```
 outcome = mean + Σ player[blue] − Σ player[red] + Σ pair[blue] − Σ pair[red]

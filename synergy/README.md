@@ -1,8 +1,8 @@
 # synergy
 
 The pipeline and model. Crawls ranked games, cuts them to the first fifteen minutes, extracts
-behavioural features, and fits a two-stage model that separates individual strength from whatever a
-specific pairing adds.
+behavioural features, and fits a model that separates individual strength from whatever a specific
+pairing adds.
 
 ## Stages
 
@@ -13,7 +13,8 @@ specific pairing adds.
 | Features | [features/build.py](features/build.py) | Runs 15 extractors over each match in parallel, streaming 16 tables to parquet |
 | Posterior | [features/posterior.py](features/posterior.py) | Position between frames as a time weighted mixture over the bracketing known points, read as mass over regions; wave state derived from it |
 | Traits | [features/traits.py](features/traits.py) | Learns the style basis by maximising between-player over within-player variance |
-| Model | [ml/model.py](ml/model.py) | Ridge on rank and playstyle predicts advantage at 15, a second ridge on the residual uses pair terms only |
+| Model | [ml/mirrored.py](ml/mirrored.py), [ml/duos.py](ml/duos.py) | What the site serves: each seat's gold at 20 from its playstyle, form and champions, the fit between two styles when it beats its shuffles, and the duo's record together |
+| Older model | [ml/model.py](ml/model.py) | Ridge on rank and playstyle predicts advantage at 15, a second ridge adds the pair terms; used by `partners` and the notebooks |
 
 ## The corpus filter
 
@@ -37,23 +38,25 @@ position is a corpse rather than a player, and `alive_at` excludes those from pr
 
 68.7% of accepted anchors land in a region neither surrounding frame shows, so most of this
 certainty is invisible to frame sampling alone. Where a position is needed between frames, the
-event walk reads a posterior over regions built from these anchors rather than a snapped point;
-the top level README's Match walk section carries the measurements behind its form.
+event walk reads a posterior over regions built from these anchors rather than a snapped point.
 
 ## What it measures
 
-Nothing trains on the end of game result. The target is advantage at 15, gold plus objectives,
-blue minus red. The pair term is `advantage_gain`, the held out R² the pair block adds over the
+No model that scores a pair trains on the end of game result; it only prices objectives in gold. The
+served model targets each pair's gold at `TARGET_MINUTE` (20) against the same two enemy seats, from
+features that stop at 15. Its reports are `seat_report.json`, `interaction_report.json` and
+`duo_report.json`.
+
+The older model targets advantage at 15, gold plus objectives, blue minus red. Its pair term is `advantage_gain`, the held out R² the pair block adds over the
 rank and playstyle baseline, and `informative` is true only when none of 20 permutation nulls
-reaches it; otherwise `pair_score` withholds the score. Every input is a player's leave one out
+reaches it; otherwise `partners` withholds its list. Every input is a player's leave one out
 playstyle from their other games, never win rate, not even as a strength control. The current
-value lives in `data/models/training_report.json` and the top level README carries the full three
-rung test.
+value lives in `data/models/training_report.json`.
 
 Individual signal is solid by contrast. Trait reliability runs 0.59 to 0.91 split-half, `policyvec`
 keeps 18 conditional action cells above 0.50, and action coupling between bot and mid sits at 40x
 its shuffled control. On the win target the pair effect never appeared; on advantage at 15 the
-style cross term is small and clear of its null.
+style cross term was small in earlier runs and the saved run does not reproduce it.
 
 ## Commands
 
@@ -62,7 +65,7 @@ style cross term is small and clear of its null.
 | `python -m synergy crawl --leaderboard` | Seed from the apex ladders and crawl outward |
 | `python -m synergy crawl --riot-id "x#tag" --no-discover` | Crawl one named player, add nobody to the frontier |
 | `python -m synergy window` | Cut timelines to fifteen minutes |
-| `python -m synergy features --workers 8` | Extract every table, 8 processes |
+| `python -m synergy features --workers 8` | Extract every table, 8 at a time; needs the broker and a running `python -m synergy worker` |
 | `python -m synergy train` | Fit traits, profiles and the pair model |
 | `python -m synergy status` | Corpus counts, frontier state, model metrics |
 | `python -m synergy pair "a#tag" "b#tag" --left-position top --right-position jungle` | Score one pairing in the positions they will play |
@@ -74,8 +77,8 @@ style cross term is small and clear of its null.
 
 ## The deep branch
 
-`deep/` trains a transformer over timeline sequences with a contrastive loss on player identity. It
-is not wired into the model, and a measurement is the reason. With champion and role injected into
+`deep/` trains a transformer over timeline sequences with a contrastive loss on player identity. Its
+embedding is one of the style blocks both models read. With champion and role injected into
 the CLS token it retrieves the same player at 40x chance, but a fresh linear probe recovers champion
 from the embedding at 100%, so the retrieval was reading the pick. With `identity_conditioning`
 off, champion recovery falls to 13% and player retrieval falls to 3x chance. The simple conditional

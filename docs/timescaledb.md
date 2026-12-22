@@ -65,7 +65,8 @@ them. Both run on a fresh database from `Store.__init__`. Set `USE_TIMESCALE=0` 
 extension and run on plain Postgres — the code does not depend on chunks.
 
 `python -m synergy reingest --workers 8` rewrites `frames` and `events` from the raw timelines
-on disk. It is idempotent and takes about 26 minutes over 43,835 matches.
+on disk. It is idempotent and takes about 26 minutes over 43,835 matches. More than one worker needs
+the broker and a running `python -m synergy worker`.
 
 ## Backups
 
