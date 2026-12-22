@@ -6,7 +6,7 @@ import pandas as pd
 
 from ..cache import get_cache
 from ..config import Settings, get_settings
-from ..ingest.store import Store
+from ..ingest.store import UNREADABLE, Store
 from ..ingest.window import truncate_timeline
 from .early import early_rows
 from .excursion import excursion_rows
@@ -94,7 +94,7 @@ def _rows_for(settings: Settings, match_ids: list[str], puuids: set[str]) -> lis
                 match = json.load(handle)
             with gzip.open(settings.timeline_dir / f"{match_id}.json.gz") as handle:
                 window = truncate_timeline(json.load(handle))
-        except (FileNotFoundError, OSError):
+        except UNREADABLE:
             continue
         parsed = ParsedTimeline(match, window)
         merged = {row["puuid"]: dict(row) for row in early_rows(match, window, parsed=parsed)}
