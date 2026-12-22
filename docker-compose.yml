@@ -59,11 +59,12 @@ services:
       - "127.0.0.1:8000:8000"
 
   web:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        API_URL: http://api:8000
     depends_on:
       - api
-    environment:
-      API_URL: http://api:8000
     ports:
       - "127.0.0.1:3000:3000"
 

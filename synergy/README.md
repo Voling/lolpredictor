@@ -70,7 +70,7 @@ style cross term was small in earlier runs and the saved run does not reproduce 
 | `python -m synergy pair "a#tag" "b#tag" --left-position top --right-position jungle` | Score one pairing in the positions they will play |
 | `python -m synergy lineup --top ... --jungle ... --mid ... --bot ... --support ...` | Score a full five |
 | `python -m synergy partners "a#tag"` | Best and worst modelled partners |
-| `python -m synergy sequences` / `deep-train` | The timeline encoder, see below |
+| `python -m synergy sequences` / `deep-train` | The timeline encoder, see below; run both once before the first `pipeline`, its `blocks` step reads the embedding |
 
 `--workers 1` forces the serial build, which takes about five times longer.
 

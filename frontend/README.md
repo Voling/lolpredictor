@@ -1,7 +1,7 @@
 # frontend
 
-Next.js 15 dashboard for the compatibility model. Server components fetch the FastAPI backend
-directly, so there is no client-side data layer to keep in sync.
+Next.js 15 site for the duo scores. Every page is static and fetches `/api/*` from the browser, so the
+live site is a plain export on CloudFront (`STATIC_EXPORT=1`).
 
 ## Running
 
@@ -18,15 +18,18 @@ directly, so there is no client-side data layer to keep in sync.
 
 | Path | Holds |
 |---|---|
-| `app/page.tsx` | Status page: corpus size, model metrics, the reliability gate |
+| `app/page.tsx` | Home page: how to use it, the score bands, recent and sample duos |
+| `app/duo`, `app/friends` | Check one duo, rank friends |
+| `app/history`, `app/account`, `app/signin` | Past checks, the linked Riot ID, sign in |
 | `app/layout.tsx` | Root layout and metadata |
 | `app/globals.css` | Every style, no framework |
 | `lib/api.ts` | Typed fetch helpers against the backend |
+| `lib/remote.ts` | Loads and polls from the browser |
+| `lib/auth.ts`, `lib/account.tsx` | Cognito sign in and who is signed in |
+| `e2e/` | Playwright tests; `stubbed.spec.ts` needs no backend |
 | `next.config.ts` | Rewrites `/api/*` to the backend |
 
-## The gate
+## Scores
 
-The backend returns `score: null` and `reliable: false` whenever `synergy_gain_sigma` is under 2.0,
-which is currently always. The UI shows that as a notice rather than hiding it or substituting a
-number, because a 0-100 score the model does not stand behind is worse than no score. Render
-`reliable` before rendering `score`.
+A score of 50 is an average duo. `lib/verdict.tsx` turns it into Great, Good, Ok or Bad. When the
+backend returns `score: null` the page shows its `note` instead of a number.
