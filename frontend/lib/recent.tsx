@@ -23,7 +23,7 @@ function Seat({ seat }: { seat: RecentSeat }) {
           ))}
         </span>
       )}
-      {rankName(seat.tier, seat.division)} <span className="demo-position">{seat.position ? positionName(seat.position) : ""}</span>
+      <span className="seat-rank">{rankName(seat.tier, seat.division)} <span className="demo-position">{seat.position ? positionName(seat.position) : ""}</span></span>
     </span>
   );
 }

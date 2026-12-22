@@ -43,7 +43,7 @@ test("friends are ranked by one duo score with a verdict and an unknown friend k
   // given
   await page.goto("/friends/");
   await page.getByLabel("Your Riot ID").fill(ME);
-  await page.getByLabel(/Friends, one per line/).fill([THIN, DEEP, "ghost#none"].join("\n"));
+  await page.getByLabel(/Friends \(one per line\)/).fill([THIN, DEEP, "ghost#none"].join("\n"));
 
   // when
   await page.getByRole("button", { name: "Rank" }).click();
@@ -107,7 +107,7 @@ test("friends with few games in a position are tagged and a missing position use
   await page.goto("/friends/");
   await page.getByLabel("Your Riot ID").fill(ME);
   await page.getByLabel("Your position").selectOption("jungle");
-  await page.getByLabel(/Friends, one per line/).fill([`${THIN}:mid`, `${THIN}:support`].join("\n"));
+  await page.getByLabel(/Friends \(one per line\)/).fill([`${THIN}:mid`, `${THIN}:support`].join("\n"));
 
   // when
   await page.getByRole("button", { name: "Rank" }).click();

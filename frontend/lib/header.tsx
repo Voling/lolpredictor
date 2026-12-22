@@ -3,12 +3,16 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { authEnabled, signedIn } from "./auth";
+import { authEnabled, onSignInChange, signedIn } from "./auth";
 
 export function SiteHeader() {
   const pathname = usePathname();
   const [member, setMember] = useState(false);
-  useEffect(() => setMember(signedIn()), [pathname]);
+  useEffect(() => {
+    const read = () => setMember(signedIn());
+    read();
+    return onSignInChange(read);
+  }, [pathname]);
   const links = [
     { href: "/friends/", label: "Rank friends" },
     { href: "/duo/", label: "Check a duo" },

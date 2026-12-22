@@ -57,8 +57,8 @@ export default function HistoryPage() {
       <p className="sub">Your past checks. Open one to see it again without spending a check.</p>
       {!account.enabled && <div className="gate"><strong>Accounts are off here.</strong>They only work on the live site.</div>}
       <AccountNotice account={account} />
-      {loading && !data && <p className="sub">Loading your checks…</p>}
-      {error && <div className="gate"><strong>Can&apos;t load your checks.</strong>{error}</div>}
+      {loading && !data && <p className="sub" role="status">Loading your checks…</p>}
+      {error && <div className="gate" role="alert"><strong>Can&apos;t load your checks.</strong>{error}</div>}
       {data && checks.length === 0 && <p>Nothing saved yet. Checks appear here after you check a duo or rank your friends.</p>}
       {data && checks.length > 0 && !data.linked && (
         <>

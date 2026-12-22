@@ -1,4 +1,5 @@
 import type { Pending } from "./api";
+import type { Poll } from "./remote";
 
 const WORDS: Record<string, string> = {
   requested: "Waiting for a worker",
@@ -29,4 +30,14 @@ export function Progress({ pending }: { pending: Pending }) {
   );
 }
 
+export function moving(pending: Pending | null | undefined): boolean {
+  return pending != null && ["requested", "queued", "running"].includes(pending.status);
+}
+
+export function pollFor(pendings: (Pending | null | undefined)[]): Poll {
+  if (pendings.some(moving)) return "moving";
+  return pendings.some((pending) => pending?.status === "ready") ? "stuck" : null;
+}
+
 export const POLL_MS = 5000;
+export const TRIES = 8;

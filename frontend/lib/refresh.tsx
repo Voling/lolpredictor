@@ -1,10 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { getEvaluations, refreshPlayer, type Pending } from "./api";
-import { POLL_MS, Progress } from "./progress";
-
-const WAITING = ["requested", "queued", "running"];
+import { getEvaluations, refreshPlayer, transient, type Pending } from "./api";
+import { POLL_MS, Progress, TRIES, moving } from "./progress";
 
 function dateOf(epoch: number): string {
   return new Date(epoch * 1000).toLocaleDateString("en-US", { month: "long", day: "numeric" });
@@ -17,7 +15,8 @@ export function RefreshButton({ name, after, onReady }: { name: string; after?: 
   const [tick, setTick] = useState(0);
   const ready = useRef(onReady);
   ready.current = onReady;
-  const waiting = Boolean(pending && WAITING.includes(pending.status));
+  const stalls = useRef(0);
+  const waiting = moving(pending);
 
   useEffect(() => {
     if (!waiting) return;
@@ -25,24 +24,32 @@ export function RefreshButton({ name, after, onReady }: { name: string; after?: 
       try {
         const found = await getEvaluations([name]);
         const next = found.players[0] ?? null;
+        stalls.current = 0;
         setPending(next);
+        if (next?.status === "failed" && next.message) setMessage(next.message);
         if (next?.status === "ready") ready.current();
         else setTick((count) => count + 1);
       } catch (error) {
+        stalls.current += 1;
+        if (stalls.current < TRIES && transient(error)) {
+          setTick((count) => count + 1);
+          return;
+        }
         setPending(null);
         setMessage(error instanceof Error ? error.message : String(error));
       }
-    }, POLL_MS);
+    }, POLL_MS * (1 + stalls.current));
     return () => clearTimeout(timer);
   }, [waiting, tick, name]);
 
   async function start() {
     setBusy(true);
     setMessage(null);
+    stalls.current = 0;
     try {
       const found = await refreshPlayer(name);
       setMessage(found.message);
-      setPending(found.pending && WAITING.includes(found.pending.status) ? found.pending : null);
+      setPending(moving(found.pending) ? found.pending : null);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
@@ -56,7 +63,7 @@ export function RefreshButton({ name, after, onReady }: { name: string; after?: 
   return (
     <div className="refresh">
       <button type="button" onClick={start} disabled={busy || waiting}>{`Pull ${name}'s new games`}</button>
-      {message && <p className="hint">{message}</p>}
+      {message && <p className="hint" role="status">{message}</p>}
       {pending && <Progress pending={pending} />}
     </div>
   );
