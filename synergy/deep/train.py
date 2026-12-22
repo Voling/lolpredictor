@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.linear_model import LogisticRegression
 
 from ..config import Settings, get_settings
 from ..features.player import STYLE_COLUMNS, normaliser, participation_styles
@@ -13,6 +14,8 @@ from .sequences import MAX_MINUTES, NO_EVENT_REGION, load_sequences
 from ..features.regions import REGIONS
 
 logger = logging.getLogger(__name__)
+PROBE_ROWS = 20_000
+PROBE_HOLDOUT = 0.2
 
 
 @dataclass
@@ -24,6 +27,8 @@ class DeepReport:
     epochs: int = 0
     final_loss: float = 0.0
     champion_accuracy: float = 0.0
+    adversary_accuracy: float = 0.0
+    champion_majority: float = 0.0
     recall_at_1: float = 0.0
     recall_at_5: float = 0.0
     mean_reciprocal_rank: float = 0.0
@@ -45,6 +50,8 @@ class DeepReport:
             "epochs": self.epochs,
             "final_loss": round(self.final_loss, 4),
             "champion_probe_accuracy": round(self.champion_accuracy, 4),
+            "champion_majority_accuracy": round(self.champion_majority, 4),
+            "adversary_accuracy": round(self.adversary_accuracy, 4),
             "retrieval": {
                 "recall_at_1": round(self.recall_at_1, 4),
                 "recall_at_5": round(self.recall_at_5, 4),
@@ -130,18 +137,37 @@ def _handwritten_embeddings(data: dict, settings: Settings) -> np.ndarray | None
     return aligned / (norms + 1e-9)
 
 
-def _batches(puuids: np.ndarray, train: np.ndarray, players: int, per_player: int, rng):
+def champion_probe(embeddings: np.ndarray, champions: np.ndarray, puuids: np.ndarray, seed: int = 42) -> tuple[float, float]:
+    rng = np.random.default_rng(seed)
+    rows = rng.permutation(len(embeddings))[:PROBE_ROWS]
+    players = rng.permutation(np.unique(puuids[rows]))
+    held = np.isin(puuids[rows], players[: max(int(len(players) * PROBE_HOLDOUT), 1)])
+    fit, test = rows[~held], rows[held]
+    names, counts = np.unique(champions[fit], return_counts=True)
+    if len(names) < 2:
+        return 0.0, 0.0
+    majority = float((champions[test] == names[counts.argmax()]).mean())
+    probe = LogisticRegression(max_iter=500).fit(embeddings[fit], champions[fit])
+    return float(probe.score(embeddings[test], champions[test])), majority
+
+
+def _paired_players(puuids: np.ndarray, train: np.ndarray) -> dict[str, list[int]]:
     by_player: dict[str, list[int]] = {}
     for index in train:
         by_player.setdefault(puuids[index], []).append(index)
-    usable = [name for name, items in by_player.items() if len(items) >= 2]
+    return {name: items for name, items in by_player.items() if len(items) >= 2}
+
+
+def _batches(puuids: np.ndarray, train: np.ndarray, players: int, per_player: int, rng):
+    by_player = _paired_players(puuids, train)
+    usable = list(by_player)
     rng.shuffle(usable)
     for start in range(0, len(usable) - players + 1, players):
         chosen = usable[start : start + players]
         batch = []
         for name in chosen:
             items = by_player[name]
-            batch.extend(rng.choice(items, size=per_player, replace=len(items) < per_player))
+            batch.extend(rng.choice(items, size=min(per_player, len(items)), replace=False))
         yield np.array(batch)
 
 
@@ -170,6 +196,9 @@ def train_encoder(
 
     puuids = data["puuid"]
     train, query = make_splits(puuids, seed)
+    epoch_steps = len(_paired_players(puuids, train)) // players_per_batch
+    if epoch_steps == 0:
+        raise ValueError(f"needs at least {players_per_batch} players with two games to train on")
     report = DeepReport(
         sequences=len(puuids),
         train_games=len(train),
@@ -208,7 +237,7 @@ def train_encoder(
         [*encoder.parameters(), *adversary.parameters()], lr=learning_rate, weight_decay=0.05
     )
     schedule = torch.optim.lr_scheduler.OneCycleLR(
-        optimiser, max_lr=learning_rate, total_steps=max(epochs * 40, 100), pct_start=0.2
+        optimiser, max_lr=learning_rate, total_steps=epochs * epoch_steps, pct_start=0.2
     )
     champion_loss = torch.nn.CrossEntropyLoss()
 
@@ -242,14 +271,14 @@ def train_encoder(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0)
             optimiser.step()
-            if step < schedule.total_steps - 1:
+            if step < epochs * epoch_steps - 1:
                 schedule.step()
             step += 1
             losses.append(float(contrastive.item()))
             accuracies.append(float((logits.argmax(dim=1) == champions[batch]).float().mean().item()))
         if losses:
             report.final_loss = float(np.mean(losses))
-            report.champion_accuracy = float(np.mean(accuracies))
+            report.adversary_accuracy = float(np.mean(accuracies))
         if epoch % 10 == 0 or epoch == epochs - 1:
             embeddings = infer(encoder, regions, event_regions, numeric, mask, champions, roles, device)
             r1, r5, mrr, chance = retrieval_metrics(embeddings, puuids, train, query)
@@ -257,19 +286,21 @@ def train_encoder(
                 {
                     "epoch": epoch,
                     "loss": round(report.final_loss, 4),
-                    "champion_accuracy": round(report.champion_accuracy, 4),
+                    "champion_accuracy": round(report.adversary_accuracy, 4),
                     "recall_at_1": round(r1, 4),
                 }
             )
             logger.info(
                 "epoch %s loss %.4f champion_acc %.3f recall@1 %.3f", epoch, report.final_loss,
-                report.champion_accuracy, r1,
+                report.adversary_accuracy, r1,
             )
 
     embeddings = infer(encoder, regions, event_regions, numeric, mask, champions, roles, device)
     r1, r5, mrr, chance = retrieval_metrics(embeddings, puuids, train, query)
     report.recall_at_1, report.recall_at_5 = r1, r5
     report.mean_reciprocal_rank, report.chance_recall_at_1 = mrr, chance
+
+    report.champion_accuracy, report.champion_majority = champion_probe(embeddings, data["champion"], puuids, seed)
 
     active = active_subset(puuids, train)
     report.active_gallery = int(len(set(puuids[active])))
@@ -292,6 +323,9 @@ def train_encoder(
                 "layers": layers,
                 "numeric": int(numeric.shape[-1]),
                 "minutes": MAX_MINUTES,
+                "identity_conditioning": identity_conditioning,
+                "champion_names": [str(name) for name in data["champion_names"]],
+                "position_names": [str(name) for name in data["position_names"]],
             },
             "numeric_mean": mean.numpy(),
             "numeric_std": std.numpy(),
@@ -317,9 +351,10 @@ def augment(mask: torch.Tensor, crop_minimum: float, step_dropout: float) -> tor
         return mask
     lengths = mask.sum(dim=1)
     steps = torch.arange(mask.shape[1], device=mask.device)[None]
-    keep = torch.rand(len(mask), device=mask.device) * (1.0 - crop_minimum) + crop_minimum
-    limit = (lengths * keep).long().clamp_min(6)[:, None]
-    start = (torch.rand(len(mask), device=mask.device) * (lengths - limit[:, 0]).clamp_min(0)).long()[:, None]
+    shortest = torch.minimum((lengths * crop_minimum).long().clamp_min(6), lengths)
+    limit = shortest + (torch.rand(len(mask), device=mask.device) * (lengths - shortest + 1)).long()
+    start = (torch.rand(len(mask), device=mask.device) * (lengths - limit + 1)).long()[:, None]
+    limit = limit[:, None]
     window = (steps >= start) & (steps < start + limit)
     view = mask & window
     if step_dropout > 0.0:
