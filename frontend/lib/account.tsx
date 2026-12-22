@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, getMe, type Me } from "./api";
-import { authEnabled, forget, signIn, signedIn } from "./auth";
+import { authEnabled, renew, signIn, signedIn } from "./auth";
 
 const RIOT_ID = "lolpredictor.riot_id";
 
@@ -21,8 +21,8 @@ export function useAccount(): Account {
     setState((current) => ({ ...current, loading: current.me == null, signedIn: true }));
     getMe()
       .then((me) => setState({ me, loading: false, error: null, signedIn: true }))
-      .catch((error) => {
-        if (error instanceof ApiError && error.status === 401) forget();
+      .catch(async (error) => {
+        if (error instanceof ApiError && error.status === 401) await renew().catch(() => null);
         setState({ me: null, loading: false, error: error instanceof Error ? error.message : String(error), signedIn: signedIn() });
       });
   }, []);
@@ -39,7 +39,7 @@ export function visiting(account: Account): boolean {
 }
 
 export function typesRiotId(account: Account): boolean {
-  return !account.enabled || visiting(account) || Boolean(account.me && !account.me.verified);
+  return !account.enabled || visiting(account) || Boolean(account.error) || Boolean(account.me && !account.me.verified);
 }
 
 function rememberedRiotId(): string {
@@ -73,7 +73,7 @@ export function SaveHint() {
 
 export function AccountNotice({ account, remaining, named = true }: { account: Account; remaining?: number; named?: boolean }) {
   if (!account.enabled) return null;
-  if (account.loading) return <p className="sub">Checking your account…</p>;
+  if (account.loading) return <p className="sub" role="status">Checking your account…</p>;
   if (!account.signedIn) {
     return (
       <div className="gate">
@@ -83,7 +83,7 @@ export function AccountNotice({ account, remaining, named = true }: { account: A
       </div>
     );
   }
-  if (account.error || !account.me) return <div className="gate"><strong>Can&apos;t load your account.</strong>{account.error}</div>;
+  if (account.error || !account.me) return <div className="gate" role="alert"><strong>Can&apos;t load your account.</strong>{account.error}</div>;
   const left = `${remaining ?? account.me.remaining} of ${account.me.daily} duo checks left today.`;
   return <p className="hint">{named && account.me.verified ? `Checking as ${account.me.riot_id}. ${left}` : left}</p>;
 }

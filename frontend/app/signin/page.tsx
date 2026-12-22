@@ -25,6 +25,10 @@ const BUTTONS: Record<Mode, string> = {
 
 const PASSWORD_RULE = "At least 12 characters with a lowercase letter and a number.";
 
+function reason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function SignInForm() {
   const params = useSearchParams();
   const router = useRouter();
@@ -55,10 +59,11 @@ function SignInForm() {
       await action();
     } catch (error) {
       if (error instanceof SignInError && error.kind === "UserNotConfirmedException") {
-        await resendCode(email).catch(() => undefined);
-        go("confirm", `Confirm your email first. We sent a new code to ${email}.`);
+        const failed = await resendCode(email).then(() => null, reason);
+        go("confirm", failed ? null : `Confirm your email first. We sent a new code to ${email}.`);
+        setProblem(failed);
       } else {
-        setProblem(error instanceof Error ? error.message : String(error));
+        setProblem(reason(error));
       }
     } finally {
       setBusy(false);
@@ -119,7 +124,7 @@ function SignInForm() {
       {!authEnabled && <div className="gate"><strong>Accounts are off here.</strong>They only work on the live site.</div>}
       {authEnabled && (
         <>
-          {notice && <p>{notice}</p>}
+          {notice && <p role="status">{notice}</p>}
           <form onSubmit={submit} className="pair stack">
             {asksEmail && (
               <label>Email <input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} maxLength={254} required /></label>
@@ -144,7 +149,7 @@ function SignInForm() {
             )}
             <button type="submit" disabled={busy}>{BUTTONS[mode]}</button>
           </form>
-          {problem && <div className="gate"><strong>That didn&apos;t work.</strong>{problem}</div>}
+          {problem && <div className="gate" role="alert"><strong>That didn&apos;t work.</strong>{problem}</div>}
           {mode === "signin" && (
             <>
               <p>New here? <button type="button" className="link" onClick={() => go("signup")}>Create an account</button></p>

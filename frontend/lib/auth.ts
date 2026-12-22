@@ -79,8 +79,22 @@ function write(storage: Storage, key: string, value: unknown) {
   }
 }
 
+function store(tokens: Tokens | null) {
+  write(localStorage, TOKENS, tokens);
+  window.dispatchEvent(new Event(TOKENS));
+}
+
+export function onSignInChange(changed: () => void): () => void {
+  window.addEventListener(TOKENS, changed);
+  window.addEventListener("storage", changed);
+  return () => {
+    window.removeEventListener(TOKENS, changed);
+    window.removeEventListener("storage", changed);
+  };
+}
+
 function keep(issued: Issued, refresh: string | null) {
-  write(localStorage, TOKENS, { access: issued.AccessToken, refresh: issued.RefreshToken ?? refresh, expires: Date.now() + (issued.ExpiresIn - 60) * 1000 });
+  store({ access: issued.AccessToken, refresh: issued.RefreshToken ?? refresh, expires: Date.now() + (issued.ExpiresIn - 60) * 1000 });
 }
 
 function username(email: string): string {
@@ -126,24 +140,25 @@ export async function accessToken(): Promise<string | null> {
   if (!authEnabled) return null;
   const tokens = read<Tokens>(localStorage, TOKENS);
   if (!tokens) return null;
-  if (tokens.expires > Date.now()) return tokens.access;
-  if (!tokens.refresh) {
-    write(localStorage, TOKENS, null);
+  return tokens.expires > Date.now() ? tokens.access : renew();
+}
+
+export async function renew(): Promise<string | null> {
+  const refresh = read<Tokens>(localStorage, TOKENS)?.refresh;
+  if (!refresh) {
+    store(null);
     return null;
   }
   try {
-    const found = await call<Authenticated>("InitiateAuth", { AuthFlow: "REFRESH_TOKEN_AUTH", AuthParameters: { REFRESH_TOKEN: tokens.refresh } });
-    if (!found.AuthenticationResult) return null;
-    keep(found.AuthenticationResult, tokens.refresh);
+    const found = await call<Authenticated>("InitiateAuth", { AuthFlow: "REFRESH_TOKEN_AUTH", AuthParameters: { REFRESH_TOKEN: refresh } });
+    if (!found.AuthenticationResult) throw new SignInError("Unknown", explain("Unknown", ""));
+    keep(found.AuthenticationResult, refresh);
     return found.AuthenticationResult.AccessToken;
   } catch (error) {
-    if (error instanceof SignInError && error.kind === "NotAuthorizedException") write(localStorage, TOKENS, null);
+    if (!(error instanceof SignInError && error.kind === "NotAuthorizedException")) throw error;
+    store(null);
     return null;
   }
-}
-
-export function forget() {
-  write(localStorage, TOKENS, null);
 }
 
 export function signedIn(): boolean {
@@ -152,7 +167,7 @@ export function signedIn(): boolean {
 
 export async function signOut() {
   const tokens = read<Tokens>(localStorage, TOKENS);
-  write(localStorage, TOKENS, null);
+  store(null);
   if (tokens?.refresh) await call("RevokeToken", { Token: tokens.refresh }).catch(() => undefined);
   window.location.assign("/");
 }

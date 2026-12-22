@@ -144,6 +144,10 @@ async function failure(response: Response): Promise<ApiError> {
   return new ApiError(message, response.status);
 }
 
+export function transient(error: unknown): boolean {
+  return !(error instanceof ApiError) || error.status === 429 || error.status >= 500;
+}
+
 async function authHeaders(): Promise<Record<string, string>> {
   const token = await accessToken();
   return token ? { "x-auth": token } : {};
@@ -154,8 +158,9 @@ async function hash(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function get<T>(path: string): Promise<T> {
-  const response = await fetch(`${base}${path}`, { cache: "no-store", headers: await authHeaders() });
+async function get<T>(path: string, open = false): Promise<T> {
+  const headers = open ? await authHeaders().catch(() => ({})) : await authHeaders();
+  const response = await fetch(`${base}${path}`, { cache: "no-store", headers });
   if (!response.ok) {
     throw await failure(response);
   }
@@ -178,7 +183,7 @@ async function post<T>(path: string, payload: unknown): Promise<T> {
 
 export const getStatus = () => get<Status>("/api/status");
 export const getMe = () => get<Me>("/api/me");
-export const getRecent = () => get<Recent>("/api/recent");
+export const getRecent = () => get<Recent>("/api/recent", true);
 export const startLink = (riotId: string) => post<Me>("/api/link", { riot_id: riotId });
 export const verifyLink = () => post<Me>("/api/link/verify", {});
 export const getPair = (a: string, b: string, aPosition?: string, bPosition?: string) => {
@@ -193,8 +198,8 @@ export const getFriends = (me: string, friends: string[], mePosition?: string) =
   for (const friend of friends) query.append("friends", friend);
   return get<Friends>(`/api/friends?${query.toString()}`);
 };
-export const getEvaluations = (names: string[]) => get<Evaluations>(`/api/evaluations?names=${encodeURIComponent(names.join(","))}`);
+export const getEvaluations = (names: string[]) => get<Evaluations>(`/api/evaluations?names=${encodeURIComponent(names.join(","))}`, true);
 export const getHistory = () => get<History>("/api/history");
 export const getSaved = <T>(id: string) => get<T>(`/api/history/${encodeURIComponent(id)}`);
-export const getShared = (token: string) => get<PairScore>(`/api/shared/${encodeURIComponent(token)}`);
+export const getShared = (token: string) => get<PairScore>(`/api/shared/${encodeURIComponent(token)}`, true);
 export const refreshPlayer = (riotId: string) => post<Refresh>("/api/refresh", { riot_id: riotId });
