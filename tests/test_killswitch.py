@@ -28,8 +28,8 @@ class _Broken(Exception):
 
 
 class _Lambda:
-    def __init__(self, broken=()):
-        self.broken = set(broken)
+    def __init__(self, broken=(), busy=0):
+        self.broken, self.busy = set(broken), busy
         self.reserved = {"lp-api": 10}
         self.states = {"uuid-history": "Enabled", "uuid-downloads": "Enabled"}
         self.calls = []
@@ -40,6 +40,9 @@ class _Lambda:
 
     def put_function_concurrency(self, FunctionName, ReservedConcurrentExecutions):
         self._check(FunctionName)
+        if self.busy:
+            self.busy -= 1
+            raise _Broken("a deploy is updating the function")
         self.calls.append(("put", FunctionName, ReservedConcurrentExecutions))
         self.reserved[FunctionName] = ReservedConcurrentExecutions
 
@@ -152,16 +155,50 @@ def test_a_failing_step_leaves_the_others_to_run_and_shows_in_the_summary():
     # given
     clients = _clients(lam=_Lambda(broken={"lp-history", "uuid-downloads"}), pipes=_Pipes(broken=True))
 
+    waits = []
+
     # when
-    results = killswitch.trip(clients, killswitch.targets(ENVIRON), "30")
+    results = killswitch.trip(clients, killswitch.targets(ENVIRON), "30", waits.append)
 
     # then
+    assert waits == list(killswitch.RETRY_SECONDS)
     failed = {step for step, result in results.items() if not result["ok"]}
     assert failed == {"history_concurrency", "downloads_mapping", "evaluate_pipe"}
     assert clients["lambda"].reserved == {"lp-api": 0, "lp-downloads": 0, "lp-sweep": 0}
     assert clients["lambda"].states == {"uuid-history": "Disabling", "uuid-downloads": "Enabled"}
     assert clients["events"].state == "DISABLED" and len(clients["ecs"].stopped) == 2
     assert "history_concurrency: _Broken: lp-history is down" in clients["sns"].published[0][2]
+
+
+def test_a_step_that_fails_in_passing_is_tried_again_after_the_others():
+    # given
+    clients, waits = _clients(lam=_Lambda(busy=1)), []
+
+    # when
+    results = killswitch.trip(clients, killswitch.targets(ENVIRON), "30", waits.append)
+
+    # then
+    assert all(result["ok"] for result in results.values()) and len(waits) == 1
+    assert clients["lambda"].reserved["lp-api"] == 0 and clients["lambda"].calls[-1] == ("put", "lp-api", 0)
+    assert list(results)[0] == "api_concurrency" and list(results)[-1] == "alerts"
+
+
+def test_a_trip_that_could_not_pause_everything_raises_after_the_other_steps_ran(monkeypatch):
+    # given
+    clients = _clients(lam=_Lambda(broken={"lp-api"}))
+    for key, value in ENVIRON.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(killswitch, "connect", lambda region=None: clients)
+    monkeypatch.setattr(killswitch, "RETRY_SECONDS", ())
+
+    # when
+    with pytest.raises(RuntimeError) as failed:
+        killswitch.handler({"action": "trip"}, None)
+
+    # then
+    assert "api_concurrency" in str(failed.value)
+    assert clients["lambda"].reserved == {"lp-api": 10, "lp-history": 0, "lp-downloads": 0, "lp-sweep": 0}
+    assert clients["events"].state == "DISABLED" and len(clients["ecs"].stopped) == 2 and len(clients["sns"].published) == 1
 
 
 def test_a_second_trip_changes_nothing_further():
