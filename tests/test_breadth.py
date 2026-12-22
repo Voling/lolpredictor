@@ -55,3 +55,21 @@ def test_queueing_puts_the_thinnest_player_at_the_front(seeded):
     # then
     assert report["queued"] == 2 and report["thinnest"] == 12 and report["deepest"] == 40
     assert popped[0] == "apex-thin"
+
+
+def test_queueing_again_puts_whoever_is_thinnest_now_first(seeded):
+    # given
+    enqueue(seeded, min_games=10)
+    path = seeded.processed_dir / "participations.parquet"
+    rows = pd.read_parquet(path)
+    grown = pd.DataFrame([{"match_id": f"more-{n}", "puuid": "apex-thin", "position": "TOP"} for n in range(90)])
+    pd.concat([rows, grown]).to_parquet(path, index=False)
+
+    # when
+    enqueue(seeded, min_games=10)
+    with Store(seeded) as store:
+        popped = store.pop_frontier(2)
+
+    # then
+    assert [entry["puuid"] for entry in popped] == ["apex-deep", "apex-thin"]
+    assert popped[0]["priority"] > popped[1]["priority"]

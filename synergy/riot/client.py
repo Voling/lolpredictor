@@ -1,14 +1,20 @@
 import asyncio
 import logging
+import math
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from ..config import Settings, get_settings
 from .ratelimit import RateLimiter
-from .routing import platform_host, region_for, region_host
+from .routing import account_region, platform_host, region_host
 
 logger = logging.getLogger(__name__)
+WINDOW_MARGIN = 0.5
+RATE_LIMIT_PAUSE = 10.0
+RATE_LIMIT_RETRIES = 20
+RATE_LIMIT_PATIENCE = 900.0
 
 
 class RiotApiError(RuntimeError):
@@ -26,14 +32,30 @@ class Unauthorized(RiotApiError):
     pass
 
 
+class RateLimited(RiotApiError):
+    pass
+
+
+def _retry_after(response: httpx.Response) -> float:
+    try:
+        seconds = float(response.headers.get("Retry-After", RATE_LIMIT_PAUSE))
+    except ValueError:
+        return RATE_LIMIT_PAUSE
+    return seconds if 0 <= seconds < math.inf else RATE_LIMIT_PAUSE
+
+
+def _segment(text: str) -> str:
+    return quote(text, safe="").replace(".", "%2E")
+
+
 class RiotClient:
     def __init__(self, settings: Settings | None = None, transport: httpx.AsyncBaseTransport | None = None):
         self.settings = settings or get_settings()
-        self.region = self.settings.region or region_for(self.settings.platform)
+        self.region = self.settings.region
         self._limiter = RateLimiter(
             [
-                (self.settings.rate_short_requests, self.settings.rate_short_seconds),
-                (self.settings.rate_long_requests, self.settings.rate_long_seconds),
+                (self.settings.rate_short_requests, self.settings.rate_short_seconds + WINDOW_MARGIN),
+                (self.settings.rate_long_requests, self.settings.rate_long_seconds + WINDOW_MARGIN),
             ]
         )
         self._semaphore: asyncio.Semaphore | None = None
@@ -42,9 +64,12 @@ class RiotClient:
         self.request_count = 0
 
     async def __aenter__(self) -> "RiotClient":
+        key = self.settings.riot_api_key
+        if not (key.isascii() and key.isprintable()):
+            raise ValueError("RIOT_API_KEY has a character no key can have")
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(15.0),
-            headers={"X-Riot-Token": self.settings.riot_api_key},
+            headers={"X-Riot-Token": key},
             transport=self._transport,
         )
         self._semaphore = asyncio.Semaphore(self.settings.concurrency)
@@ -59,18 +84,21 @@ class RiotClient:
         if self._client is None:
             raise RuntimeError("RiotClient must be used as an async context manager")
         assert self._semaphore is not None
-        attempt = 0
+        attempt = limited = 0
+        waited = 0.0
         while True:
             await self._limiter.acquire()
-            async with self._semaphore:
-                try:
+            try:
+                async with self._semaphore:
                     response = await self._client.get(url, params=params)
-                except httpx.TransportError as exc:
-                    if attempt >= self.settings.max_retries:
-                        raise RiotApiError(0, url, str(exc)) from exc
-                    attempt += 1
-                    await asyncio.sleep(2**attempt)
-                    continue
+            except httpx.LocalProtocolError:
+                raise RiotApiError(0, url, "the request could not be sent") from None
+            except httpx.TransportError as exc:
+                if attempt >= self.settings.max_retries:
+                    raise RiotApiError(0, url, str(exc)) from exc
+                attempt += 1
+                await asyncio.sleep(2**attempt)
+                continue
             self.request_count += 1
             if response.status_code == 200:
                 return response.json()
@@ -79,9 +107,13 @@ class RiotClient:
             if response.status_code in (401, 403):
                 raise Unauthorized(response.status_code, url, response.text)
             if response.status_code == 429:
-                retry_after = float(response.headers.get("Retry-After", "10"))
-                logger.warning("rate limited, sleeping %ss", retry_after)
-                self._limiter.penalise(retry_after)
+                pause = max(_retry_after(response), float(limited))
+                limited += 1
+                waited += pause
+                if limited > RATE_LIMIT_RETRIES or waited > RATE_LIMIT_PATIENCE:
+                    raise RateLimited(429, url, response.text)
+                logger.warning("rate limited, sleeping %ss", pause)
+                self._limiter.penalise(pause)
                 continue
             if response.status_code >= 500 and attempt < self.settings.max_retries:
                 attempt += 1
@@ -90,11 +122,11 @@ class RiotClient:
             raise RiotApiError(response.status_code, url, response.text)
 
     async def account_by_riot_id(self, name: str, tag: str) -> dict:
-        url = f"{region_host(self.region)}/riot/account/v1/accounts/by-riot-id/{name}/{tag}"
+        url = f"{region_host(account_region(self.region))}/riot/account/v1/accounts/by-riot-id/{_segment(name)}/{_segment(tag)}"
         return await self._get(url)
 
     async def account_by_puuid(self, puuid: str) -> dict:
-        url = f"{region_host(self.region)}/riot/account/v1/accounts/by-puuid/{puuid}"
+        url = f"{region_host(account_region(self.region))}/riot/account/v1/accounts/by-puuid/{puuid}"
         return await self._get(url)
 
     async def league_entries(self, puuid: str) -> list[dict]:
