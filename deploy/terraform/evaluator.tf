@@ -43,8 +43,8 @@ resource "aws_ecr_lifecycle_policy" "evaluator" {
   policy = jsonencode({
     rules = [{
       rulePriority = 1
-      description  = "keep the last five images"
-      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 5 }
+      description  = "keep the last ten images"
+      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 10 }
       action       = { type = "expire" }
     }]
   })

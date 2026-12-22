@@ -18,8 +18,8 @@ resource "aws_ecr_lifecycle_policy" "api" {
   policy = jsonencode({
     rules = [{
       rulePriority = 1
-      description  = "keep the three newest images"
-      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 3 }
+      description  = "keep the ten newest images"
+      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 10 }
       action       = { type = "expire" }
     }]
   })
@@ -137,20 +137,24 @@ resource "aws_lambda_function" "api" {
 
   environment {
     variables = {
-      PUBLIC_API         = "1"
-      COGNITO_POOL_ID    = aws_cognito_user_pool.users.id
-      COGNITO_REGION     = var.region
-      ACCOUNTS_TABLE     = aws_dynamodb_table.accounts.name
-      RIOT_KEY_PARAMETER = local.riot_key_parameter
-      DAILY_DUOS         = tostring(var.daily_duos)
-      MAX_FRIENDS        = tostring(var.max_friends)
-      MODEL_STORE        = "s3://${aws_s3_bucket.models.bucket}"
-      EVALUATED_STORE    = "s3://${aws_s3_bucket.evaluated.bucket}"
-      EVALUATED_CAP_GB   = tostring(var.evaluated_cap_gb)
-      DAILY_EVALUATIONS  = tostring(var.daily_evaluations)
-      USER_EVALUATIONS   = tostring(var.user_evaluations)
-      HISTORY_QUEUE      = aws_sqs_queue.history.url
-      RIOT_LIMITS        = var.riot_limits
+      PUBLIC_API            = "1"
+      COGNITO_POOL_ID       = aws_cognito_user_pool.users.id
+      COGNITO_REGION        = var.region
+      ACCOUNTS_TABLE        = aws_dynamodb_table.accounts.name
+      RIOT_KEY_PARAMETER    = local.riot_key_parameter
+      DAILY_DUOS            = tostring(var.daily_duos)
+      VISITOR_DUOS          = tostring(var.visitor_duos)
+      ANONYMOUS_DUOS        = tostring(var.anonymous_duos)
+      MAX_FRIENDS           = tostring(var.max_friends)
+      MODEL_STORE           = "s3://${aws_s3_bucket.models.bucket}"
+      EVALUATED_STORE       = "s3://${aws_s3_bucket.evaluated.bucket}"
+      EVALUATED_CAP_GB      = tostring(var.evaluated_cap_gb)
+      DAILY_EVALUATIONS     = tostring(var.daily_evaluations)
+      USER_EVALUATIONS      = tostring(var.user_evaluations)
+      VISITOR_EVALUATIONS   = tostring(var.visitor_evaluations)
+      ANONYMOUS_EVALUATIONS = tostring(var.anonymous_evaluations)
+      HISTORY_QUEUE         = aws_sqs_queue.history.url
+      RIOT_LIMITS           = var.riot_limits
     }
   }
 }
