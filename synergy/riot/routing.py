@@ -30,6 +30,10 @@ def region_for(platform: str) -> str:
     return PLATFORM_TO_REGION[key]
 
 
+def account_region(region: str) -> str:
+    return "asia" if region.lower() == "sea" else region
+
+
 def platform_host(platform: str) -> str:
     return f"https://{platform.lower()}.api.riotgames.com"
 
@@ -39,7 +43,7 @@ def region_host(region: str) -> str:
 
 
 def split_riot_id(riot_id: str) -> tuple[str, str]:
-    if "#" not in riot_id:
+    if riot_id.count("#") != 1:
         raise ValueError(f"riot id must look like name#tag, got {riot_id!r}")
     name, _, tag = riot_id.partition("#")
     name = name.strip()
