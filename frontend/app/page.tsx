@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { getRecent, getStatus } from "@/lib/api";
-import { useAccount, useRiotId } from "@/lib/account";
+import { useAccount } from "@/lib/account";
 import { authEnabled } from "@/lib/auth";
 import { DemoCarousel } from "@/lib/demo";
 import { RecentDuos } from "@/lib/recent";
@@ -18,7 +18,6 @@ const BANDS = [
 
 export default function Home() {
   const account = useAccount();
-  const yours = useRiotId();
   const canAsk = !authEnabled || account.signedIn;
   const { data: status, error } = useRemote(canAsk ? getStatus : null, `status|${canAsk}`);
   const { data: recent } = useRemote(getRecent, "recent");
@@ -27,24 +26,18 @@ export default function Home() {
     <main>
       <h1>lolpredictor</h1>
       <p className="sub">Find out which friends you play best with in ranked.</p>
-      <form method="get" action="/duo/" className="pair quick">
-        <label>Your Riot ID <input key={yours} name="a" defaultValue={yours} placeholder="name#tag" autoCapitalize="none" autoCorrect="off" spellCheck={false} required /></label>
-        <label>Friend&apos;s Riot ID <input name="b" placeholder="name#tag" autoCapitalize="none" autoCorrect="off" spellCheck={false} required /></label>
-        <button type="submit">Check</button>
-      </form>
+      <p className="nav"><Link href="/friends/">Rank friends</Link><Link href="/duo/">Check a duo</Link>{authEnabled && <Link href="/account/">Account</Link>}{authEnabled && account.signedIn && <Link href="/history/">Past checks</Link>}</p>
 
       <h3>How to use it</h3>
       {authEnabled && <p>You don&apos;t need an account. Sign in to save your checks.</p>}
-      <div className="ways">
-        <p><Link href="/friends/">Rank your friends</Link>. Enter your Riot ID and your friends&apos; Riot IDs. Each friend gets a score.</p>
-        <p><Link href="/duo/">Check one duo</Link>. Enter your Riot ID and one friend&apos;s Riot ID to get a score for the two of you.</p>
-      </div>
+      <p><Link href="/friends/">Rank your friends</Link>. Enter your Riot ID and your friends&apos; Riot IDs. Each friend gets a score.</p>
+      <p><Link href="/duo/">Check one duo</Link>. Enter your Riot ID and one friend&apos;s Riot ID to get a score for the two of you.</p>
 
       <h3>What the score means</h3>
       <p>50 is an average duo for your two positions. Higher is better.</p>
       <ul className="legend">
         {BANDS.map((band) => (
-          <li key={band.range}><Verdict score={band.score} /> <span className="range">{band.range}</span></li>
+          <li key={band.range}><Verdict score={band.score} /> {band.range}</li>
         ))}
       </ul>
 
@@ -59,7 +52,6 @@ export default function Home() {
       <DemoCarousel />
 
       <h3>How it works</h3>
-      <div className="steps">
       <p>
         Your playstyle is how you tend to react to events and what events you initiate. When you play with a teammate who likes to take dragon, what are you doing?
         Where are you when you ward in the first 5 minutes? Where do you stand in lane against your opponent? We count what you did each time.
@@ -72,7 +64,6 @@ export default function Home() {
         From both playstyles, your champions, and any games you two played together, your score predicts how far ahead your two
         positions will be in gold at 20 minutes. Teams that are ahead at 20 minutes win more often.
       </p>
-      </div>
       <p className="sub">A score is simply a prediction. Any one game can go either way but higher scores often result in a higher winrate.</p>
 
       {error && <div className="gate" role="alert"><strong>The server isn&apos;t reachable right now.</strong>{error}</div>}

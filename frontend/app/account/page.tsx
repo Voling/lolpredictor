@@ -67,7 +67,7 @@ export default function AccountPage() {
 
   return (
     <main>
-      <h1>Account</h1>
+      <h1><Link href="/">lolpredictor</Link></h1>
       <p className="sub">Your account</p>
       {!account.enabled && <div className="gate"><strong>Accounts are off here.</strong>They only work on the live site.</div>}
       {account.enabled && account.loading && <p className="sub" role="status">Checking your account…</p>}

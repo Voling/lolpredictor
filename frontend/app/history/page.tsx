@@ -53,7 +53,7 @@ export default function HistoryPage() {
   const recent = yours.flatMap((check) => (check.duos ?? []).map((duo) => ({ ...duo, href: href(check) }))).slice(0, RECENT);
   return (
     <main>
-      <h1>Past checks</h1>
+      <h1><Link href="/">lolpredictor</Link></h1>
       <p className="sub">Your past checks. Open one to see it again without spending a check.</p>
       {!account.enabled && <div className="gate"><strong>Accounts are off here.</strong>They only work on the live site.</div>}
       <AccountNotice account={account} />

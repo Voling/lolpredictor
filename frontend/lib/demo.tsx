@@ -13,14 +13,11 @@ export function DemoCarousel() {
       <ul className="demo-track">
         {rows.map((duo, index) => (
           <li key={index} aria-hidden={index >= DEMO_DUOS.length}>
-            <strong className="duo-score"><Score score={duo.score} /></strong>
-            <div>
-              <div className="demo-names">
-                {duo.left} <span className="demo-position">{duo.leftPosition}</span> with {duo.right} <span className="demo-position">{duo.rightPosition}</span>
-              </div>
-              <div className="demo-result">
-                <Verdict score={duo.score} /> <span className={`demo-gold${duo.gold > 0 ? " ahead" : duo.gold < 0 ? " behind" : ""}`}>{gold(duo.gold)}</span>
-              </div>
+            <div className="demo-names">
+              {duo.left} <span className="demo-position">{duo.leftPosition}</span> with {duo.right} <span className="demo-position">{duo.rightPosition}</span>
+            </div>
+            <div className="demo-result">
+              <strong><Score score={duo.score} /></strong> <Verdict score={duo.score} /> <span className={`demo-gold${duo.gold > 0 ? " ahead" : duo.gold < 0 ? " behind" : ""}`}>{gold(duo.gold)}</span>
             </div>
           </li>
         ))}

@@ -119,7 +119,7 @@ function SignInForm() {
 
   return (
     <main>
-      <h1>Account</h1>
+      <h1><Link href="/">lolpredictor</Link></h1>
       <p className="sub">{TITLES[mode]}</p>
       {!authEnabled && <div className="gate"><strong>Accounts are off here.</strong>They only work on the live site.</div>}
       {authEnabled && (

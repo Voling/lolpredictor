@@ -214,6 +214,7 @@ test("a failed token refresh keeps the user signed in and still offers the form"
   // then
   await expect(page.getByRole("alert").filter({ hasText: "We can't reach the sign in service." })).toBeVisible();
   await expect(page.getByRole("button", { name: "Check" })).toBeVisible();
+  await page.goto("/");
   await expect(page.getByRole("link", { name: "Past checks" })).toBeVisible();
   expect(await kept(page)).not.toBeNull();
 });
@@ -316,9 +317,9 @@ test("a member can see and reach every menu link on a phone", async ({ page }) =
   for (const width of [320, 390, 393]) {
     // when
     await page.setViewportSize({ width, height: 700 });
-    await page.goto("/duo/");
-    const links = page.locator(".site-nav a");
-    await expect(links).toHaveText(["Rank friends", "Check a duo", "Past checks", "Account"]);
+    await page.goto("/");
+    const links = page.locator("p.nav a");
+    await expect(links).toHaveText(["Rank friends", "Check a duo", "Account", "Past checks"]);
 
     // then
     for (const box of await links.evaluateAll((found) => found.map((link) => link.getBoundingClientRect().toJSON()))) {
